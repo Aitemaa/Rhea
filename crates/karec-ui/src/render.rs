@@ -359,9 +359,9 @@ fn draw_hero_card(
     // Row 2: Replay Buffer progress bar
     let meta_y = r.y + 48.0;
     let left_meta = if let Some(msg) = &state.stats.last_status_message {
-        truncate_str(msg, 40)
+        truncate_str(msg, 54)
     } else if let Some(err) = &state.diagnostic_error {
-        truncate_str(err, 42)
+        truncate_str(err, 54)
     } else {
         format!(
             "Replay Buffer · {}s window · {:.0} fps · {} dropped",

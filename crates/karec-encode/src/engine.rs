@@ -69,14 +69,30 @@ impl CaptureEngine {
         }
     }
 
-    pub fn update_config(&self, config: KarecConfig) {
+    pub fn update_config(&mut self, config: KarecConfig) {
+        let mut restart_mode: Option<RecorderMode> = None;
         if let Ok(mut guard) = self.shared.lock() {
+            let pipeline_changed = guard.config.codec != config.codec
+                || guard.config.resolution != config.resolution
+                || guard.config.fps != config.fps
+                || guard.config.bitrate_kbps != config.bitrate_kbps
+                || guard.config.gpu_preference != config.gpu_preference;
             let budget = config.ring_budget_bytes();
             let secs = config.replay_seconds;
             guard.ring.reconfigure(budget, secs);
             guard.stats.buffer_cap_bytes = budget;
             guard.recent_clips = scan_recent_clips(&config.output_dir);
             guard.config = config;
+            if pipeline_changed && guard.mode.is_active() {
+                guard.ring.clear();
+                guard.stats.buffer_used_bytes = 0;
+                guard.stats.buffer_duration_secs = 0.0;
+                restart_mode = Some(guard.mode);
+            }
+        }
+        if let Some(mode) = restart_mode {
+            self.stop_worker();
+            self.set_mode(mode);
         }
     }
 
@@ -96,6 +112,8 @@ impl CaptureEngine {
             RecorderMode::Armed | RecorderMode::Recording => {
                 if let Ok(mut guard) = self.shared.lock() {
                     guard.mode = mode;
+                    guard.stats.last_status_message = None;
+                    guard.stats.dropped_frames = 0;
                     if mode == RecorderMode::Recording {
                         guard.stats.recording_elapsed_secs = 0;
                     }
@@ -165,8 +183,11 @@ impl CaptureEngine {
     }
 
     fn ensure_worker_running(&mut self) {
-        if self.worker.is_some() {
-            return;
+        if let Some(handle) = self.worker.as_ref() {
+            if !handle.is_finished() {
+                return;
+            }
+            self.stop_worker();
         }
         self.stop_flag.store(false, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
@@ -211,12 +232,10 @@ fn run_windows_worker(
     stop: Arc<AtomicBool>,
     config: KarecConfig,
 ) {
-    let (target_w, target_h) = config.resolution.resolve(1920, 1080);
     let mut session = match crate::windows_impl::WindowsCaptureSession::start(
         config.codec,
         config.gpu_preference.as_opt(),
-        target_w,
-        target_h,
+        config.resolution,
         config.fps,
         config.bitrate_kbps,
     ) {
@@ -233,6 +252,10 @@ fn run_windows_worker(
     if let Ok(mut g) = shared.lock() {
         g.active_width = session.width;
         g.active_height = session.height;
+        g.stats.active_vendor = session.encoder_vendor;
+        g.stats.active_encoder_label =
+            format!("{} · {}", session.encoder_name, session.codec.label());
+        g.stats.zero_copy = session.zero_copy;
     }
 
     let mut fmp4_writer: Option<FragmentedMp4Writer<BufWriter<File>>> = None;
@@ -247,6 +270,16 @@ fn run_windows_worker(
         };
         if mode == RecorderMode::Idle {
             break;
+        }
+
+        if mode != RecorderMode::Recording
+            && let Some(writer) = fmp4_writer.take()
+        {
+            let _ = writer.finish();
+            rec_start = None;
+            if let Ok(mut g) = shared.lock() {
+                g.recent_clips = scan_recent_clips(&g.config.output_dir);
+            }
         }
 
         if mode == RecorderMode::Recording && fmp4_writer.is_none() {

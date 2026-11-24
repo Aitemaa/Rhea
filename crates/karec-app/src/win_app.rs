@@ -174,6 +174,7 @@ impl WinState {
 
     fn sync_from_engine(&mut self) {
         let (mode, stats, clips) = self.engine.snapshot_ui();
+        let was_active = self.state.mode.is_active();
         self.state.mode = mode;
         self.state.stats.fps = stats.fps;
         self.state.stats.dropped_frames = stats.dropped_frames;
@@ -181,10 +182,16 @@ impl WinState {
         self.state.stats.buffer_cap_bytes = stats.buffer_cap_bytes;
         self.state.stats.buffer_duration_secs = stats.buffer_duration_secs;
         self.state.stats.recording_elapsed_secs = stats.recording_elapsed_secs;
-        if stats.last_status_message.is_some() {
-            self.state.stats.last_status_message = stats.last_status_message;
+        self.state.stats.last_status_message = stats.last_status_message;
+        if stats.active_vendor != karec_core::GpuVendor::Other(0) {
+            self.state.stats.active_vendor = stats.active_vendor;
+            self.state.stats.active_encoder_label = stats.active_encoder_label;
+            self.state.stats.zero_copy = stats.zero_copy;
         }
         self.state.recent_clips = clips;
+        if was_active && !self.state.mode.is_active() {
+            self.update_timer();
+        }
     }
 
     fn handle_action(&mut self, action: UiAction) {
@@ -195,6 +202,7 @@ impl WinState {
                 } else {
                     RecorderMode::Armed
                 };
+                self.state.stats.last_status_message = None;
                 self.engine.set_mode(next);
                 self.state.mode = next;
                 self.update_timer();
@@ -219,6 +227,7 @@ impl WinState {
                 } else {
                     RecorderMode::Recording
                 };
+                self.state.stats.last_status_message = None;
                 self.engine.set_mode(next);
                 self.state.mode = next;
                 self.update_timer();
