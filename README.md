@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/built%20with-Rust%20%C2%B7%20DXGI%20%C2%B7%20Wayland-262626?style=flat-square&labelColor=0a0a0a" alt="Built with Rust · DXGI · Wayland">
   <img src="https://img.shields.io/badge/GPUs-NVIDIA%20%C2%B7%20AMD%20%C2%B7%20Intel%20Arc-262626?style=flat-square&labelColor=0a0a0a" alt="GPUs: NVIDIA · AMD · Intel Arc">
   <img src="https://img.shields.io/badge/status-early%20stage-e8262d?style=flat-square&labelColor=0a0a0a" alt="Status: early stage">
-  <img src="https://img.shields.io/badge/size-1.29%20MiB%20Linux-262626?style=flat-square&labelColor=0a0a0a" alt="Binary size">
+  <img src="https://img.shields.io/badge/size-1.33%20MiB%20Win%20%C2%B7%201.29%20MiB%20Linux-262626?style=flat-square&labelColor=0a0a0a" alt="Binary size">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-262626?style=flat-square&labelColor=0a0a0a" alt="License: MIT"></a>
 </p>
 
@@ -52,9 +52,9 @@ Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe)
 
 | Metric | NVIDIA App / Medal / OBS (est.) | **Karec Win** | **Karec Linux (Niri)** | PRD target |
 | :--- | :--- | :--- | :--- | :--- |
-| **Release binary** | 300–900 MB installed | *measured in CI* | **1.29 MiB** (1,348,672 B) | ≤ 3.5 MiB |
-| **Private RAM (idle)** | 150–600 MB | *measured on Win* | **12.4 MB** (`12,676 KB` RSS) | ≤ 35 MB |
-| **Cold start → first frame** | 1,000–4,000 ms | *measured on Win* | **5.14 ms** (probe: 19.84 ms) | ≤ 120 ms |
+| **Release binary** | 300–900 MB installed | **1.33 MiB** (1,393,664 B) | **1.29 MiB** (1,348,672 B) | ≤ 3.5 MiB |
+| **Private RAM (idle)** | 150–600 MB | **14.9 MB** (`15,248 KB` RSS) | **12.4 MB** (`12,676 KB` RSS) | ≤ 35 MB |
+| **Cold start → first frame** | 1,000–4,000 ms | **7.14 ms** (probe: 27.95 ms) | **5.14 ms** (probe: 19.84 ms) | ≤ 120 ms |
 | **Dynamic `.so` GUI/codec deps** | FFmpeg / Qt / CEF / Electron | Win32 / DXGI / MF only | **0** (`libc`, `libm`, `libgcc_s` only) | 0 |
 | **Idle CPU / after close** | 1–5% / persistent daemons | **0% / 0 processes** | **0% / 0 processes** | 0% / 0 |
 
