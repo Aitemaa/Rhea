@@ -50,18 +50,7 @@ jobs:
         run: |
           cd target/release
           sha256sum karec-*-windows-x64-setup.exe karec.exe karec-*-windows-x64.zip > SHA256SUMS-windows.txt
-      - if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            target/release/karec-*-windows-x64-setup.exe
-            target/release/karec.exe
-            target/release/karec-*-windows-x64.zip
-            target/release/SHA256SUMS-windows.txt
-          draft: true
-          generate_release_notes: true
-      - if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
           name: karec-windows-x64
           path: |
@@ -73,8 +62,6 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
       - name: Check tag matches workspace version
@@ -98,18 +85,32 @@ jobs:
           cp target/release/karec packaging/linux/karec.desktop packaging/linux/install.sh assets/icon.svg LICENSE "$stage/"
           tar -C target/release -czf "${stage}.tar.gz" "karec-${ver}-linux-x64"
           (cd target/release && sha256sum "karec-${ver}-linux-x64.tar.gz" > SHA256SUMS-linux.txt)
-      - if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            target/release/karec-*-linux-x64.tar.gz
-            target/release/SHA256SUMS-linux.txt
-          draft: true
-          generate_release_notes: true
-      - if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
           name: karec-linux-x64
           path: |
             target/release/karec-*-linux-x64.tar.gz
             target/release/SHA256SUMS-linux.txt
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat SHA256SUMS-windows.txt SHA256SUMS-linux.txt > SHA256SUMS.txt
+          rm -f SHA256SUMS-windows.txt SHA256SUMS-linux.txt
+          ls -lh
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          draft: true
+          generate_release_notes: true
