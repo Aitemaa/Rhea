@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024"
+     role="img" aria-label="Karec icon">
+  <!-- Rounded dark tile -->
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="#222222"/>
+
+  <!-- Subtle domain motif: circular instant-replay arc with rewind arrowhead -->
+  <g stroke="#4a4a4a" stroke-width="38" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M 658.8 148.5 A 392 392 0 1 1 365.2 148.5"/>
+    <polyline points="715.9,124.3 658.8,148.5 683.0,205.6"/>
+  </g>
+
+  <!-- Shared ka-suite split white K -->
+  <g stroke="#ffffff" stroke-width="72" stroke-linecap="round">
+    <line x1="327.4" y1="268.0" x2="327.4" y2="756.0"/>
+    <line x1="497.2" y1="445.4" x2="688.6" y2="268.0"/>
+    <line x1="497.2" y1="578.6" x2="688.6" y2="756.0"/>
+  </g>
+
+  <!-- Signature red focal mark: concentric broadcast REC tally -->
+  <circle cx="425.4" cy="512.0" r="42" fill="none" stroke="#e8262d" stroke-width="11"/>
+  <circle cx="425.4" cy="512.0" r="18" fill="#e8262d"/>
+</svg>

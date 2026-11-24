@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+repository = "https://github.com/Aitemaa/Karec"
+
+[workspace.dependencies]
+karec-core = { path = "crates/karec-core" }
+karec-mux = { path = "crates/karec-mux" }
+karec-encode = { path = "crates/karec-encode" }
+karec-ui = { path = "crates/karec-ui" }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+ab_glyph = "0.2"
+png = "0.18"
+windows = "0.62"
+embed-manifest = "1.5"
+winresource = "0.1"
+rustix = { version = "1", features = ["fs", "mm", "event", "pipe", "process"] }
+wayrs-client = "1"
+wayrs-protocols = { version = "0.14", features = [
+  "xdg-shell",
+  "xdg-decoration-unstable-v1",
+  "xdg-output-unstable-v1",
+  "wlr-screencopy-unstable-v1",
+  "fractional-scale-v1",
+  "viewporter",
+  "cursor-shape-v1",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3

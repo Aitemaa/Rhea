@@ -1,0 +1,139 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="Karec: Instant native pure-Rust replay &amp; game clip recorder" width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20Wayland-262626?style=flat-square&labelColor=0a0a0a" alt="Platform: Windows 10/11 | Linux Wayland">
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%C2%B7%20DXGI%20%C2%B7%20Wayland-262626?style=flat-square&labelColor=0a0a0a" alt="Built with Rust · DXGI · Wayland">
+  <img src="https://img.shields.io/badge/GPUs-NVIDIA%20%C2%B7%20AMD%20%C2%B7%20Intel%20Arc-262626?style=flat-square&labelColor=0a0a0a" alt="GPUs: NVIDIA · AMD · Intel Arc">
+  <img src="https://img.shields.io/badge/status-early%20stage-e8262d?style=flat-square&labelColor=0a0a0a" alt="Status: early stage">
+  <img src="https://img.shields.io/badge/size-1.29%20MiB%20Linux-262626?style=flat-square&labelColor=0a0a0a" alt="Binary size">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-262626?style=flat-square&labelColor=0a0a0a" alt="License: MIT"></a>
+</p>
+
+<p align="center">
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#footprint">Footprint</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#cli">CLI</a> ·
+  <a href="#installing--building">Installing &amp; Building</a> ·
+  <a href="docs/PRD.md">PRD</a> ·
+  <a href="#license">License</a>
+</p>
+
+---
+
+Instant native replay &amp; game clip recorder for **Windows 10/11** and **Linux (Wayland)** — 100% pure Rust, one portable binary, works across **NVIDIA, AMD, and Intel Arc** GPUs, zero anti-cheat hooks, zero bloat.
+
+Karec = **Ka**rel + **rec** (*record*). Same family as [Kavox](https://github.com/Aitemaa/Kavox), [Kadex](https://github.com/Aitemaa/Kadex), [Kapix](https://github.com/Aitemaa/Kapix), and [Kalux](https://github.com/Aitemaa/Kalux): the same warm neutral tokens, hairline chrome, and one red accent, with light/dark following your OS theme.
+
+- **All modern GPUs, zero vendor lock-in:** automatically probes and prefers zero-copy hardware encode on the active display GPU across **NVIDIA NVENC**, **AMD VCN / AMF**, and **Intel Arc / Iris Xe QuickSync** (H.264, HEVC, AV1) — no NVIDIA App, no Adrenalin overlay, no FFmpeg bundled.
+- **100% anti-cheat safe by construction:** compositor-level capture (`IDXGIOutputDuplication` on Windows, `zwlr_screencopy_manager_v1` / PipeWire on Wayland) and standard `RegisterHotKey` / compositor IPC. Zero DLL injection, zero `OpenProcess` on games, zero `WH_KEYBOARD_LL` hooks, zero topmost game overlays.
+- **Instant replay ring buffer &amp; pure-Rust MP4 muxer:** keeps the last 15–120 s of compressed packets in a strictly capped GOP-aligned RAM ring and flushes `faststart` `.mp4` (`moov` before `mdat`) atomically on hotkey; manual recording streams crash-safe fragmented MP4 (`fMP4`).
+- **Native Windows &amp; Linux Wayland stacks:** raw `windows` Win32 + DXGI + D3D11 + Media Foundation on Windows; pure-Rust `wayrs-client` over `$WAYLAND_DISPLAY` (`xdg-decoration` server-side mode, fractional scale, `poll(2)` 0% idle loop, zero GUI/codec `.so` links) tested live on CachyOS + Niri.
+
+Full requirements: [docs/PRD.md](docs/PRD.md).
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/karec-dark.png" alt="Karec dark theme control HUD on CachyOS + Niri with Intel hardware encoder telemetry" width="72%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/karec-light.png" alt="Karec light theme control HUD with replay buffer bar and recent clips" width="72%">
+</p>
+
+<sub>Rendered offscreen by Karec's own renderer (<code>karec --screenshot docs/screenshots/karec-dark.png</code> and <code>--light</code>).</sub>
+
+## Footprint
+
+Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe) and GitHub Actions (`windows-latest`):
+
+| Metric | NVIDIA App / Medal / OBS (est.) | **Karec Win** | **Karec Linux (Niri)** | PRD target |
+| :--- | :--- | :--- | :--- | :--- |
+| **Release binary** | 300–900 MB installed | *measured in CI* | **1.29 MiB** (1,348,672 B) | ≤ 3.5 MiB |
+| **Private RAM (idle)** | 150–600 MB | *measured on Win* | **12.4 MB** (`12,676 KB` RSS) | ≤ 35 MB |
+| **Cold start → first frame** | 1,000–4,000 ms | *measured on Win* | **5.14 ms** (probe: 19.84 ms) | ≤ 120 ms |
+| **Dynamic `.so` GUI/codec deps** | FFmpeg / Qt / CEF / Electron | Win32 / DXGI / MF only | **0** (`libc`, `libm`, `libgcc_s` only) | 0 |
+| **Idle CPU / after close** | 1–5% / persistent daemons | **0% / 0 processes** | **0% / 0 processes** | 0% / 0 |
+
+## Shortcuts
+
+| Window Key | Global / Niri Bind | Action |
+| :--- | :--- | :--- |
+| `Space` | `Alt+F8` / `karec toggle-arm` | Arm or disarm instant replay buffer |
+| `S` | `Alt+F10` / `karec save` | Save replay buffer to `faststart` `.mp4` |
+| `R` | `Alt+F9` / `karec record` | Start or stop manual recording |
+| `M` | `Alt+M` | Toggle microphone mute |
+| `O` | — | Open saved clips folder |
+| `?` | — | Toggle keyboard shortcuts overlay |
+| `Esc` | — | Close overlay or close window |
+| `Ctrl+Q` | `karec quit` | Stop capture and exit cleanly (0 processes) |
+
+## CLI
+
+```bash
+karec                                          # launch control window
+karec --minimized                              # start armed in background (tray / IPC)
+karec probe [--json]                           # list displays, GPUs (NVIDIA/AMD/Intel), HW encoders
+karec save                                     # IPC: flush replay buffer to .mp4
+karec record                                   # IPC: toggle manual recording
+karec toggle-arm                               # IPC: arm/disarm replay buffer
+karec status                                   # IPC: print live recorder status
+karec quit                                     # IPC: clean shutdown
+karec --version                                # print version
+karec --bench-startup                          # JSON startup + probe + RSS timings
+karec --screenshot out.png [--light]           # offscreen 2x HiDPI PNG render
+```
+
+On Linux, override auto-detected GTK theme with `KAREC_THEME=dark` or `KAREC_THEME=light`.
+
+## Installing & Building
+
+Requires Rust 1.88+ (edition 2024).
+
+### Windows
+
+Download `karec-<version>-windows-x64-setup.exe` from Releases (per-user install into `%LOCALAPPDATA%\Programs\Karec` with no admin prompt, optional "Start armed on login" task, clean uninstaller that preserves clips and settings), or grab the standalone portable `karec.exe`.
+
+To build from source:
+
+```powershell
+cargo build --release -p karec-app   # → target\release\karec.exe
+cargo test --workspace
+```
+
+### Linux (Wayland / CachyOS + Niri)
+
+```bash
+cargo build --release -p karec-app   # → target/release/karec
+cargo test --workspace
+
+# Install ~/.local/bin/karec, desktop entry, and icon:
+./packaging/linux/install.sh
+```
+
+Or build an Arch / CachyOS package via `cd packaging/arch && makepkg -si`.
+
+Optional Niri snippet (see [`packaging/niri/karec.kdl`](packaging/niri/karec.kdl)):
+
+```kdl
+window-rule {
+    match app-id=r#"^karec$"#
+    open-floating true
+    default-column-width { fixed 540; }
+    default-window-height { fixed 660; }
+}
+
+binds {
+    Alt+F10 { spawn "karec" "save"; }
+    Alt+F9  { spawn "karec" "record"; }
+    Alt+F8  { spawn "karec" "toggle-arm"; }
+}
+```
+
+## License
+
+MIT — Ignatius Karel. See [LICENSE](LICENSE).
+The bundled **Archivo** UI typeface is licensed under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).

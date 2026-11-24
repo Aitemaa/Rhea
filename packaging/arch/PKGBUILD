@@ -1,0 +1,29 @@
+# Maintainer: Ignatius Karel <https://github.com/Aitemaa/Karec>
+pkgname=karec
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Instant native pure-Rust replay & game clip recorder (NVIDIA, AMD, Intel Arc)"
+arch=('x86_64')
+url="https://github.com/Aitemaa/Karec"
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+optdepends=(
+    'vulkan-icd-loader: Vulkan Video hardware encoding probe (NVIDIA, AMD, Intel Arc)'
+    'libva: VA-API hardware encoding probe (AMD, Intel Arc/iGPU)'
+)
+makedepends=('rust' 'cargo')
+source=()
+
+build() {
+    cd "$startdir/../.."
+    cargo build --release -p karec-app --locked
+}
+
+package() {
+    cd "$startdir/../.."
+    install -Dm755 "target/release/karec" "$pkgdir/usr/bin/karec"
+    install -Dm644 "packaging/linux/karec.desktop" "$pkgdir/usr/share/applications/karec.desktop"
+    install -Dm644 "assets/icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/karec.svg"
+    install -Dm644 "packaging/niri/karec.kdl" "$pkgdir/usr/share/doc/karec/niri-karec.kdl"
+    install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check tag matches workspace version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml."
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p karec-app --locked
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $stage = "target/release/karec-${{ steps.version.outputs.version }}-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/karec.exe $stage/
+          Copy-Item LICENSE $stage/
+          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $release = (Resolve-Path target/release).Path
+          & $iscc /Q "/DAppVersion=${{ steps.version.outputs.version }}" "/DSourceDir=$release" "/DOutputDir=$release" packaging/windows/karec.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Checksums
+        shell: bash
+        run: |
+          cd target/release
+          sha256sum karec-*-windows-x64-setup.exe karec.exe karec-*-windows-x64.zip > SHA256SUMS-windows.txt
+      - if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            target/release/karec-*-windows-x64-setup.exe
+            target/release/karec.exe
+            target/release/karec-*-windows-x64.zip
+            target/release/SHA256SUMS-windows.txt
+          draft: true
+          generate_release_notes: true
+      - if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: karec-windows-x64
+          path: |
+            target/release/karec-*-windows-x64-setup.exe
+            target/release/karec.exe
+            target/release/karec-*-windows-x64.zip
+            target/release/SHA256SUMS-windows.txt
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check tag matches workspace version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml."
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p karec-app --locked
+      - name: Package Linux tarball & checksums
+        run: |
+          ver="${{ steps.version.outputs.version }}"
+          stage="target/release/karec-${ver}-linux-x64"
+          mkdir -p "$stage"
+          cp target/release/karec packaging/linux/karec.desktop packaging/linux/install.sh assets/icon.svg LICENSE "$stage/"
+          tar -C target/release -czf "${stage}.tar.gz" "karec-${ver}-linux-x64"
+          (cd target/release && sha256sum "karec-${ver}-linux-x64.tar.gz" > SHA256SUMS-linux.txt)
+      - if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            target/release/karec-*-linux-x64.tar.gz
+            target/release/SHA256SUMS-linux.txt
+          draft: true
+          generate_release_notes: true
+      - if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: karec-linux-x64
+          path: |
+            target/release/karec-*-linux-x64.tar.gz
+            target/release/SHA256SUMS-linux.txt

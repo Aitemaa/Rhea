@@ -1,0 +1,340 @@
+//! Application state, recent clips, shortcuts, and UI actions.
+
+use std::path::PathBuf;
+
+use crate::config::{AudioMixMode, GpuPreference, KarecConfig, ResolutionPreset};
+use crate::gpu::{GpuVendor, ProbeReport, SelectedEncoder, VideoCodec};
+use crate::theme::ThemeMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderMode {
+    Idle,
+    Armed,
+    Recording,
+    Flushing,
+}
+
+impl RecorderMode {
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::Armed => "ARMED",
+            Self::Recording => "REC",
+            Self::Flushing => "SAVING",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Armed | Self::Recording | Self::Flushing)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveStats {
+    pub fps: f32,
+    pub dropped_frames: u64,
+    pub buffer_used_bytes: usize,
+    pub buffer_cap_bytes: usize,
+    pub buffer_duration_secs: f32,
+    pub recording_elapsed_secs: u64,
+    pub active_vendor: GpuVendor,
+    pub active_encoder_label: String,
+    pub zero_copy: bool,
+    pub last_status_message: Option<String>,
+}
+
+impl Default for LiveStats {
+    fn default() -> Self {
+        Self {
+            fps: 0.0,
+            dropped_frames: 0,
+            buffer_used_bytes: 0,
+            buffer_cap_bytes: 45 * 1024 * 1024,
+            buffer_duration_secs: 0.0,
+            recording_elapsed_secs: 0,
+            active_vendor: GpuVendor::Other(0),
+            active_encoder_label: "Probing GPUs...".into(),
+            zero_copy: true,
+            last_status_message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentClip {
+    pub file_name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub duration_secs: f32,
+    pub timestamp_label: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShortcutEntry {
+    pub key: &'static str,
+    pub global: &'static str,
+    pub description: &'static str,
+}
+
+pub const SHORTCUTS: &[ShortcutEntry] = &[
+    ShortcutEntry {
+        key: "Space",
+        global: "Alt+F8",
+        description: "Arm or disarm instant replay buffer",
+    },
+    ShortcutEntry {
+        key: "S",
+        global: "Alt+F10",
+        description: "Save replay buffer to faststart .mp4",
+    },
+    ShortcutEntry {
+        key: "R",
+        global: "Alt+F9",
+        description: "Start or stop manual recording",
+    },
+    ShortcutEntry {
+        key: "M",
+        global: "Alt+M",
+        description: "Toggle microphone mute",
+    },
+    ShortcutEntry {
+        key: "O",
+        global: "—",
+        description: "Open saved clips folder",
+    },
+    ShortcutEntry {
+        key: "?",
+        global: "—",
+        description: "Toggle keyboard shortcuts overlay",
+    },
+    ShortcutEntry {
+        key: "Esc",
+        global: "—",
+        description: "Close overlay or hide window",
+    },
+    ShortcutEntry {
+        key: "Ctrl+Q",
+        global: "karec quit",
+        description: "Stop capture and exit cleanly (0 processes)",
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    ToggleArm,
+    SaveReplay,
+    ToggleRecord,
+    CycleGpu,
+    SetCodec(VideoCodec),
+    SetResolution(ResolutionPreset),
+    SetFps(u32),
+    SetBitrateKbps(u32),
+    SetReplaySeconds(u32),
+    ToggleDesktopAudio,
+    ToggleMicAudio,
+    ToggleAudioMixMode,
+    OpenClipsFolder,
+    OpenClip(usize),
+    DeleteClip(usize),
+    ToggleShortcuts,
+    ToggleTheme,
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub theme: ThemeMode,
+    pub mode: RecorderMode,
+    pub config: KarecConfig,
+    pub probe: ProbeReport,
+    pub selected_encoder: Option<SelectedEncoder>,
+    pub stats: LiveStats,
+    pub recent_clips: Vec<RecentClip>,
+    pub show_shortcuts: bool,
+    pub diagnostic_error: Option<String>,
+}
+
+impl AppState {
+    pub fn new(theme: ThemeMode, config: KarecConfig, probe: ProbeReport) -> Self {
+        let mut state = Self {
+            theme,
+            mode: RecorderMode::Idle,
+            stats: LiveStats {
+                buffer_cap_bytes: config.ring_budget_bytes(),
+                ..LiveStats::default()
+            },
+            config,
+            probe,
+            selected_encoder: None,
+            recent_clips: Vec::new(),
+            show_shortcuts: false,
+            diagnostic_error: None,
+        };
+        state.refresh_selected_encoder();
+        state
+    }
+
+    pub fn refresh_selected_encoder(&mut self) {
+        self.selected_encoder = self.probe.select_encoder(
+            self.config.codec,
+            self.config.gpu_preference.as_opt(),
+            self.config.display_id.as_deref(),
+        );
+        self.stats.buffer_cap_bytes = self.config.ring_budget_bytes();
+        if let Some(sel) = &self.selected_encoder {
+            self.stats.active_vendor = sel.encoder.vendor;
+            self.stats.active_encoder_label =
+                format!("{} · {}", sel.encoder.name, sel.encoder.codec.label());
+            self.stats.zero_copy = sel.zero_copy;
+            self.diagnostic_error = None;
+        } else {
+            self.stats.active_vendor = GpuVendor::Other(0);
+            self.stats.active_encoder_label = "No HW encoder detected".into();
+            self.stats.zero_copy = false;
+            self.diagnostic_error = Some(
+                "No hardware video encoder found (NVIDIA NVENC / AMD VCN / Intel Arc QSV). Check GPU driver."
+                    .into(),
+            );
+        }
+    }
+
+    pub fn apply_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::ToggleArm => {
+                self.mode = match self.mode {
+                    RecorderMode::Idle => RecorderMode::Armed,
+                    RecorderMode::Armed => RecorderMode::Idle,
+                    other => other,
+                };
+            }
+            UiAction::SaveReplay => {
+                if self.mode == RecorderMode::Armed {
+                    self.stats.last_status_message = Some("Flushing replay...".into());
+                }
+            }
+            UiAction::ToggleRecord => {
+                self.mode = match self.mode {
+                    RecorderMode::Recording => RecorderMode::Idle,
+                    _ => RecorderMode::Recording,
+                };
+            }
+            UiAction::CycleGpu => {
+                let adapters = &self.probe.adapters;
+                if adapters.is_empty() {
+                    self.config.gpu_preference = GpuPreference::Auto;
+                } else {
+                    self.config.gpu_preference = match &self.config.gpu_preference {
+                        GpuPreference::Auto => GpuPreference::Adapter(adapters[0].id.clone()),
+                        GpuPreference::Adapter(cur) => {
+                            let idx = adapters.iter().position(|a| &a.id == cur);
+                            match idx {
+                                Some(i) if i + 1 < adapters.len() => {
+                                    GpuPreference::Adapter(adapters[i + 1].id.clone())
+                                }
+                                _ => GpuPreference::Auto,
+                            }
+                        }
+                    };
+                }
+                self.refresh_selected_encoder();
+            }
+            UiAction::SetCodec(codec) => {
+                self.config.codec = codec;
+                self.refresh_selected_encoder();
+            }
+            UiAction::SetResolution(res) => {
+                self.config.resolution = res;
+            }
+            UiAction::SetFps(fps) => {
+                self.config.fps = fps;
+            }
+            UiAction::SetBitrateKbps(kbps) => {
+                self.config.bitrate_kbps = kbps;
+                self.stats.buffer_cap_bytes = self.config.ring_budget_bytes();
+            }
+            UiAction::SetReplaySeconds(secs) => {
+                self.config.replay_seconds = secs;
+                self.stats.buffer_cap_bytes = self.config.ring_budget_bytes();
+            }
+            UiAction::ToggleDesktopAudio => {
+                self.config.desktop_audio_enabled = !self.config.desktop_audio_enabled;
+            }
+            UiAction::ToggleMicAudio => {
+                self.config.mic_enabled = !self.config.mic_enabled;
+            }
+            UiAction::ToggleAudioMixMode => {
+                self.config.audio_mix_mode = match self.config.audio_mix_mode {
+                    AudioMixMode::SingleMixed => AudioMixMode::DualTrack,
+                    AudioMixMode::DualTrack => AudioMixMode::SingleMixed,
+                };
+            }
+            UiAction::ToggleShortcuts => {
+                self.show_shortcuts = !self.show_shortcuts;
+            }
+            UiAction::ToggleTheme => {
+                self.theme = match self.theme {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::Dark,
+                };
+            }
+            UiAction::OpenClipsFolder
+            | UiAction::OpenClip(_)
+            | UiAction::DeleteClip(_)
+            | UiAction::Quit => {}
+        }
+    }
+
+    pub fn gpu_selection_label(&self) -> String {
+        match &self.config.gpu_preference {
+            GpuPreference::Auto => {
+                if let Some(sel) = &self.selected_encoder
+                    && let Some(adapter) = &sel.adapter
+                {
+                    format!("Auto ({})", adapter.name)
+                } else {
+                    "Auto (Match Display GPU)".into()
+                }
+            }
+            GpuPreference::Adapter(id) => self
+                .probe
+                .adapters
+                .iter()
+                .find(|a| &a.id == id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| id.clone()),
+        }
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_duration_sec(secs: f32) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let m = total / 60;
+    let s = total % 60;
+    if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn format_clock_mmss(secs: u64) -> String {
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m:02}:{s:02}")
+}
