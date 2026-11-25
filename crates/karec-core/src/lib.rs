@@ -8,8 +8,8 @@ pub mod theme;
 
 pub use config::{AudioMixMode, GpuPreference, KarecConfig, RateControl, ResolutionPreset};
 pub use gpu::{
-    DisplayInfo, EncodeBackend, GpuAdapter, GpuVendor, HardwareEncoderInfo, ProbeReport,
-    SelectedEncoder, VideoCodec,
+    AudioDeviceInfo, AudioDeviceKind, DisplayInfo, EncodeBackend, GpuAdapter, GpuVendor,
+    HardwareEncoderInfo, ProbeReport, SelectedEncoder, VideoCodec,
 };
 pub use ring::{EncodedPacket, GopRingBuffer, RingSnapshot, TrackKind};
 pub use state::{

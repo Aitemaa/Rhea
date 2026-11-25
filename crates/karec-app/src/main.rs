@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use karec_core::config::default_config_path;
 use karec_core::{
-    AppState, DisplayInfo, EncodeBackend, GpuAdapter, GpuVendor, HardwareEncoderInfo, KarecConfig,
-    ProbeReport, RecentClip, RecorderMode, ThemeMode, VideoCodec,
+    AppState, AudioDeviceInfo, AudioDeviceKind, DisplayInfo, EncodeBackend, GpuAdapter, GpuVendor,
+    HardwareEncoderInfo, KarecConfig, ProbeReport, RecentClip, RecorderMode, ThemeMode, VideoCodec,
 };
 use karec_encode::probe_hardware;
 use karec_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, render_screenshot_png, render_ui};
@@ -181,6 +181,22 @@ fn print_probe_human(report: &ProbeReport) {
     if let Some(sel) = report.select_encoder(VideoCodec::H264, None, None) {
         println!("Auto-selected: {}", sel.reason);
     }
+    println!("Audio Outputs ({}):", report.audio_outputs.len());
+    for d in &report.audio_outputs {
+        println!(
+            "  - {}{}",
+            d.name,
+            if d.is_default { " (default)" } else { "" }
+        );
+    }
+    println!("Microphones ({}):", report.audio_inputs.len());
+    for d in &report.audio_inputs {
+        println!(
+            "  - {}{}",
+            d.name,
+            if d.is_default { " (default)" } else { "" }
+        );
+    }
     for note in &report.notes {
         println!("Note: {note}");
     }
@@ -259,10 +275,19 @@ fn run_screenshot(args: &[String]) -> Result<(), String> {
         ThemeMode::Dark
     };
 
-    // Deterministic showcase state reflecting Karec armed with multi-GPU detection & recent clips.
+    // Deterministic showcase state reflecting Karec armed with multi-GPU detection & audio selectors.
     let mut probe = probe_hardware();
     if probe.adapters.is_empty() || probe.encoders.is_empty() {
         probe = demo_multi_gpu_probe();
+    }
+    if probe.audio_outputs.is_empty() || probe.audio_inputs.is_empty() {
+        let demo = demo_multi_gpu_probe();
+        if probe.audio_outputs.is_empty() {
+            probe.audio_outputs = demo.audio_outputs;
+        }
+        if probe.audio_inputs.is_empty() {
+            probe.audio_inputs = demo.audio_inputs;
+        }
     }
     let config = KarecConfig {
         output_dir: PathBuf::from("~/Videos/Karec"),
@@ -379,6 +404,34 @@ fn demo_multi_gpu_probe() -> ProbeReport {
                 adapter_id: Some("gpu-2".into()),
                 zero_copy_capable: true,
                 low_power: true,
+            },
+        ],
+        audio_outputs: vec![
+            AudioDeviceInfo {
+                id: "out-0".into(),
+                name: "Headphones (HyperX Cloud III)".into(),
+                kind: AudioDeviceKind::Output,
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "out-1".into(),
+                name: "Speakers (Realtek USB Audio)".into(),
+                kind: AudioDeviceKind::Output,
+                is_default: false,
+            },
+        ],
+        audio_inputs: vec![
+            AudioDeviceInfo {
+                id: "in-0".into(),
+                name: "Microphone (Elgato Wave:3)".into(),
+                kind: AudioDeviceKind::Input,
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "in-1".into(),
+                name: "Headset Mic (HyperX Cloud III)".into(),
+                kind: AudioDeviceKind::Input,
+                is_default: false,
             },
         ],
         notes: vec![],

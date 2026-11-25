@@ -169,6 +169,29 @@ pub struct HardwareEncoderInfo {
     pub low_power: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioDeviceKind {
+    Output,
+    Input,
+}
+
+impl AudioDeviceKind {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Output => "output",
+            Self::Input => "input",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioDeviceKind,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedEncoder {
     pub encoder: HardwareEncoderInfo,
@@ -183,6 +206,8 @@ pub struct ProbeReport {
     pub displays: Vec<DisplayInfo>,
     pub adapters: Vec<GpuAdapter>,
     pub encoders: Vec<HardwareEncoderInfo>,
+    pub audio_outputs: Vec<AudioDeviceInfo>,
+    pub audio_inputs: Vec<AudioDeviceInfo>,
     pub notes: Vec<String>,
 }
 
@@ -382,6 +407,46 @@ impl ProbeReport {
         }
         s.push_str("],\n");
 
+        s.push_str("  \"audio_outputs\": [");
+        for (i, d) in self.audio_outputs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("\n    {");
+            s.push_str(&format!(
+                "\"id\": \"{}\", \"name\": \"{}\", \"kind\": \"{}\", \"is_default\": {}",
+                json_escape(&d.id),
+                json_escape(&d.name),
+                d.kind.id(),
+                d.is_default
+            ));
+            s.push('}');
+        }
+        if !self.audio_outputs.is_empty() {
+            s.push_str("\n  ");
+        }
+        s.push_str("],\n");
+
+        s.push_str("  \"audio_inputs\": [");
+        for (i, d) in self.audio_inputs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("\n    {");
+            s.push_str(&format!(
+                "\"id\": \"{}\", \"name\": \"{}\", \"kind\": \"{}\", \"is_default\": {}",
+                json_escape(&d.id),
+                json_escape(&d.name),
+                d.kind.id(),
+                d.is_default
+            ));
+            s.push('}');
+        }
+        if !self.audio_inputs.is_empty() {
+            s.push_str("\n  ");
+        }
+        s.push_str("],\n");
+
         s.push_str("  \"notes\": [");
         for (i, n) in self.notes.iter().enumerate() {
             if i > 0 {
@@ -490,6 +555,8 @@ mod tests {
                     low_power: false,
                 },
             ],
+            audio_outputs: vec![],
+            audio_inputs: vec![],
             notes: vec![],
         }
     }

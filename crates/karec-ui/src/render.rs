@@ -14,7 +14,7 @@ use tiny_skia::Pixmap;
 use crate::draw::{Canvas, FontWeight, Rect};
 
 pub const DEFAULT_WIDTH: u32 = 560;
-pub const DEFAULT_HEIGHT: u32 = 710;
+pub const DEFAULT_HEIGHT: u32 = 780;
 
 #[derive(Debug, Clone)]
 pub struct HitZone {
@@ -94,8 +94,8 @@ pub fn render_ui(
     );
     y += cap_h + 12.0;
 
-    // 4. Audio Card
-    let audio_h = 74.0f32;
+    // 4. Audio Card (toggles + output/microphone device selectors)
+    let audio_h = 146.0f32;
     draw_audio_card(
         &mut canvas,
         &mut layout,
@@ -807,6 +807,105 @@ fn draw_audio_card(
         pal,
         hover,
     );
+
+    let label_w = 112.0;
+    let ctrl_x = ix + label_w;
+    let ctrl_w = iw - label_w;
+    let row_h = 30.0;
+
+    // Row 2: Desktop Output Device (WASAPI loopback)
+    let out_y = by + bh + 8.0;
+    let out_label = state.desktop_audio_device_label();
+    draw_device_selector_row(
+        c,
+        layout,
+        ix,
+        out_y,
+        ctrl_x,
+        ctrl_w,
+        row_h,
+        "Desktop Output",
+        &out_label,
+        state.config.desktop_audio_enabled,
+        UiAction::CycleDesktopAudioDevice,
+        pal,
+        hover,
+    );
+
+    // Row 3: Microphone Input Device (WASAPI capture)
+    let mic_y = out_y + row_h + 6.0;
+    let mic_label = state.mic_device_label();
+    draw_device_selector_row(
+        c,
+        layout,
+        ix,
+        mic_y,
+        ctrl_x,
+        ctrl_w,
+        row_h,
+        "Microphone",
+        &mic_label,
+        state.config.mic_enabled,
+        UiAction::CycleMicDevice,
+        pal,
+        hover,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_device_selector_row(
+    c: &mut Canvas<'_>,
+    layout: &mut FrameLayout,
+    label_x: f32,
+    row_y: f32,
+    ctrl_x: f32,
+    ctrl_w: f32,
+    row_h: f32,
+    title: &str,
+    value: &str,
+    enabled: bool,
+    action: UiAction,
+    pal: &Palette,
+    hover: Option<(f32, f32)>,
+) {
+    c.draw_text(
+        title,
+        label_x,
+        row_y + 8.0,
+        12.5,
+        FontWeight::Medium,
+        pal.muted,
+    );
+    let rect = Rect::new(ctrl_x, row_y, ctrl_w, row_h);
+    let hovered = hover.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+    c.fill_round_rect(
+        rect,
+        RADIUS_FIELD,
+        if hovered { pal.surface_2 } else { pal.surface },
+    );
+    c.stroke_round_rect(rect, RADIUS_FIELD, 1.0, pal.line);
+
+    let text = truncate_str(value, 36);
+    c.draw_text(
+        &text,
+        rect.x + 12.0,
+        row_y + 8.0,
+        12.0,
+        FontWeight::Medium,
+        if enabled { pal.text } else { pal.muted },
+    );
+
+    let hint = "Cycle";
+    let hw = c.measure_text(hint, 10.5, FontWeight::Medium);
+    c.draw_text(
+        hint,
+        rect.x + rect.w - hw - 10.0,
+        row_y + 9.0,
+        10.5,
+        FontWeight::Medium,
+        pal.faint,
+    );
+    layout.hits.push(HitZone { rect, action });
 }
 
 #[allow(clippy::too_many_arguments)]

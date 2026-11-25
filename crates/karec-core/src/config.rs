@@ -126,8 +126,10 @@ pub struct KarecConfig {
     pub gpu_preference: GpuPreference,
     pub display_id: Option<String>,
     pub desktop_audio_enabled: bool,
+    pub desktop_audio_device_id: Option<String>,
     pub desktop_volume_pct: u8,
     pub mic_enabled: bool,
+    pub mic_device_id: Option<String>,
     pub mic_volume_pct: u8,
     pub audio_mix_mode: AudioMixMode,
     pub save_chime: bool,
@@ -147,8 +149,10 @@ impl Default for KarecConfig {
             gpu_preference: GpuPreference::Auto,
             display_id: None,
             desktop_audio_enabled: true,
+            desktop_audio_device_id: None,
             desktop_volume_pct: 100,
             mic_enabled: false,
+            mic_device_id: None,
             mic_volume_pct: 85,
             audio_mix_mode: AudioMixMode::SingleMixed,
             save_chime: true,
@@ -200,11 +204,20 @@ impl KarecConfig {
             "desktop_audio_enabled = {}\n",
             self.desktop_audio_enabled
         ));
+        if let Some(d) = &self.desktop_audio_device_id {
+            out.push_str(&format!(
+                "desktop_audio_device_id = \"{}\"\n",
+                escape_str(d)
+            ));
+        }
         out.push_str(&format!(
             "desktop_volume_pct = {}\n",
             self.desktop_volume_pct
         ));
         out.push_str(&format!("mic_enabled = {}\n", self.mic_enabled));
+        if let Some(m) = &self.mic_device_id {
+            out.push_str(&format!("mic_device_id = \"{}\"\n", escape_str(m)));
+        }
         out.push_str(&format!("mic_volume_pct = {}\n", self.mic_volume_pct));
         out.push_str(&format!(
             "audio_mix_mode = \"{}\"\n",
@@ -279,6 +292,10 @@ impl KarecConfig {
                         cfg.desktop_audio_enabled = b;
                     }
                 }
+                "desktop_audio_device_id" => {
+                    let s = unquote(val);
+                    cfg.desktop_audio_device_id = if s.is_empty() { None } else { Some(s) };
+                }
                 "desktop_volume_pct" => {
                     if let Ok(n) = val.parse::<u8>() {
                         cfg.desktop_volume_pct = n.min(100);
@@ -288,6 +305,10 @@ impl KarecConfig {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.mic_enabled = b;
                     }
+                }
+                "mic_device_id" => {
+                    let s = unquote(val);
+                    cfg.mic_device_id = if s.is_empty() { None } else { Some(s) };
                 }
                 "mic_volume_pct" => {
                     if let Ok(n) = val.parse::<u8>() {
@@ -399,8 +420,10 @@ mod tests {
             gpu_preference: GpuPreference::Adapter("intel-arc-0".into()),
             display_id: Some("DP-1".into()),
             desktop_audio_enabled: true,
+            desktop_audio_device_id: Some("{0.0.0.00000000}.{speakers-1}".into()),
             desktop_volume_pct: 90,
             mic_enabled: true,
+            mic_device_id: Some("{0.0.1.00000000}.{usb-mic-1}".into()),
             mic_volume_pct: 75,
             audio_mix_mode: AudioMixMode::DualTrack,
             save_chime: false,

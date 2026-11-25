@@ -170,6 +170,11 @@ pub fn probe_windows() -> ProbeReport {
             .push("Media Foundation unavailable on this Windows image.".into());
     }
 
+    // 3. Enumerate active WASAPI audio outputs (loopback) and microphone inputs.
+    let (audio_outputs, audio_inputs) = crate::win_audio::enumerate_windows_audio_devices();
+    report.audio_outputs = audio_outputs;
+    report.audio_inputs = audio_inputs;
+
     if com_ok {
         // SAFETY: paired with successful `CoInitializeEx`.
         unsafe { CoUninitialize() };
@@ -296,6 +301,8 @@ pub struct WindowsCaptureSession {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    session_start: Instant,
+    last_pts_100ns: i64,
     frame_index: u64,
     last_slot: Option<usize>,
     last_submit: Instant,
@@ -308,6 +315,7 @@ impl WindowsCaptureSession {
         resolution: ResolutionPreset,
         fps: u32,
         bitrate_kbps: u32,
+        session_start: Instant,
     ) -> Result<Self, String> {
         // SAFETY: initialize COM & MF on capture thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -444,6 +452,8 @@ impl WindowsCaptureSession {
             width: out_w,
             height: out_h,
             fps,
+            session_start,
+            last_pts_100ns: -1,
             frame_index: 0,
             last_slot: None,
             last_submit: Instant::now() - Duration::from_secs(1),
@@ -482,9 +492,12 @@ impl WindowsCaptureSession {
                 res_result?;
                 if should_blit {
                     self.last_slot = Some(slot);
-                    Some(slot)
-                } else {
+                }
+                // Pace submissions to target FPS so 144Hz/165Hz/240Hz monitors stay lip-synced with audio.
+                if self.frame_index == 0 || self.last_submit.elapsed() >= frame_period {
                     self.last_slot
+                } else {
+                    None
                 }
             }
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -583,7 +596,13 @@ impl WindowsCaptureSession {
 
     fn submit_slot(&mut self, slot: usize) -> Result<(), String> {
         let frame_dur_100ns = 10_000_000i64 / self.fps.max(1) as i64;
-        let pts_100ns = (self.frame_index as i64) * frame_dur_100ns;
+        let now_100ns = (self.session_start.elapsed().as_nanos() / 100) as i64;
+        let pts_100ns = if self.last_pts_100ns < 0 {
+            now_100ns
+        } else {
+            now_100ns.max(self.last_pts_100ns + 1_000)
+        };
+        self.last_pts_100ns = pts_100ns;
         self.frame_index += 1;
 
         let buf: IMFMediaBuffer = if self.d3d11_bound {

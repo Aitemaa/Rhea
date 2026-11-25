@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use karec_core::{GopRingBuffer, KarecConfig, LiveStats, ProbeReport, RecentClip, RecorderMode};
-use karec_mux::{FragmentedMp4Writer, VideoTrackConfig, mux_faststart_mp4};
+use karec_mux::{AudioTrackConfig, FragmentedMp4Writer, VideoTrackConfig, mux_faststart_mp4};
 
 #[derive(Debug)]
 struct SharedEngine {
@@ -20,6 +20,7 @@ struct SharedEngine {
     recent_clips: Vec<RecentClip>,
     active_width: u32,
     active_height: u32,
+    audio_config: AudioTrackConfig,
     save_requested: bool,
     record_file: Option<PathBuf>,
 }
@@ -58,6 +59,7 @@ impl CaptureEngine {
             recent_clips,
             active_width: 1920,
             active_height: 1080,
+            audio_config: AudioTrackConfig::default(),
             save_requested: false,
             record_file: None,
         }));
@@ -76,7 +78,14 @@ impl CaptureEngine {
                 || guard.config.resolution != config.resolution
                 || guard.config.fps != config.fps
                 || guard.config.bitrate_kbps != config.bitrate_kbps
-                || guard.config.gpu_preference != config.gpu_preference;
+                || guard.config.gpu_preference != config.gpu_preference
+                || guard.config.desktop_audio_enabled != config.desktop_audio_enabled
+                || guard.config.desktop_audio_device_id != config.desktop_audio_device_id
+                || guard.config.desktop_volume_pct != config.desktop_volume_pct
+                || guard.config.mic_enabled != config.mic_enabled
+                || guard.config.mic_device_id != config.mic_device_id
+                || guard.config.mic_volume_pct != config.mic_volume_pct
+                || guard.config.audio_mix_mode != config.audio_mix_mode;
             let budget = config.ring_budget_bytes();
             let secs = config.replay_seconds;
             guard.ring.reconfigure(budget, secs);
@@ -125,7 +134,7 @@ impl CaptureEngine {
     }
 
     pub fn save_replay(&self) -> Result<PathBuf, String> {
-        let (snapshot, video_cfg, output_dir) = {
+        let (snapshot, video_cfg, audio_cfg, output_dir) = {
             let mut guard = self
                 .shared
                 .lock()
@@ -140,14 +149,19 @@ impl CaptureEngine {
                 height: guard.active_height,
                 fps: guard.config.fps,
             };
+            let acfg = if !snap.audio_desktop.is_empty() || !snap.audio_mic.is_empty() {
+                Some(guard.audio_config.clone())
+            } else {
+                None
+            };
             let out_dir = guard.config.output_dir.clone();
             guard.save_requested = false;
-            (snap, vcfg, out_dir)
+            (snap, vcfg, acfg, out_dir)
         };
 
         let start = Instant::now();
-        let mp4_bytes =
-            mux_faststart_mp4(&snapshot, &video_cfg, None).map_err(|e| format!("MP4 mux: {e}"))?;
+        let mp4_bytes = mux_faststart_mp4(&snapshot, &video_cfg, audio_cfg.as_ref())
+            .map_err(|e| format!("MP4 mux: {e}"))?;
 
         fs::create_dir_all(&output_dir)
             .map_err(|e| format!("create output dir {}: {e}", output_dir.display()))?;
@@ -232,12 +246,14 @@ fn run_windows_worker(
     stop: Arc<AtomicBool>,
     config: KarecConfig,
 ) {
+    let session_start = Instant::now();
     let mut session = match crate::windows_impl::WindowsCaptureSession::start(
         config.codec,
         config.gpu_preference.as_opt(),
         config.resolution,
         config.fps,
         config.bitrate_kbps,
+        session_start,
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -249,19 +265,64 @@ fn run_windows_worker(
         }
     };
 
+    let audio_req = crate::win_audio::AudioSessionConfig {
+        desktop_enabled: config.desktop_audio_enabled,
+        desktop_device_id: config.desktop_audio_device_id.clone(),
+        desktop_volume_pct: config.desktop_volume_pct,
+        mic_enabled: config.mic_enabled,
+        mic_device_id: config.mic_device_id.clone(),
+        mic_volume_pct: config.mic_volume_pct,
+        mix_mode: config.audio_mix_mode,
+    };
+
+    let mut audio_warning: Option<String> = None;
+    let audio_session = if audio_req.any_enabled() {
+        match crate::win_audio::WindowsAudioSession::start(audio_req.clone(), session_start) {
+            Ok(a) => {
+                audio_warning = a.warning.clone();
+                Some(a)
+            }
+            Err(err) => {
+                audio_warning = Some(format!("Audio off: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let active_audio_cfg = audio_session
+        .as_ref()
+        .map(|a| a.audio_config.clone())
+        .unwrap_or_default();
+    let active_audio_tracks = audio_session
+        .as_ref()
+        .map(|a| {
+            a.active_tracks
+                .iter()
+                .map(|&kind| (kind, active_audio_cfg.clone()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     if let Ok(mut g) = shared.lock() {
         g.active_width = session.width;
         g.active_height = session.height;
+        g.audio_config = active_audio_cfg;
         g.stats.active_vendor = session.encoder_vendor;
         g.stats.active_encoder_label =
             format!("{} · {}", session.encoder_name, session.codec.label());
         g.stats.zero_copy = session.zero_copy;
+        if let Some(warn) = audio_warning {
+            g.stats.last_status_message = Some(warn);
+        }
     }
 
     let mut fmp4_writer: Option<FragmentedMp4Writer<BufWriter<File>>> = None;
     let mut rec_start: Option<Instant> = None;
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
+    let mut audio_packets = Vec::with_capacity(32);
 
     while !stop.load(Ordering::Relaxed) {
         let mode = match shared.lock() {
@@ -288,7 +349,7 @@ fn run_windows_worker(
                 .output_dir
                 .join(format!("Karec_Rec_{}.mp4", timestamp_slug()));
             if let Ok(file) = File::create(&path) {
-                fmp4_writer = Some(FragmentedMp4Writer::new(
+                fmp4_writer = Some(FragmentedMp4Writer::with_audio(
                     BufWriter::new(file),
                     VideoTrackConfig {
                         codec: config.codec,
@@ -296,12 +357,18 @@ fn run_windows_worker(
                         height: session.height,
                         fps: session.fps,
                     },
+                    active_audio_tracks.clone(),
                 ));
                 rec_start = Some(Instant::now());
                 if let Ok(mut g) = shared.lock() {
                     g.record_file = Some(path);
                 }
             }
+        }
+
+        audio_packets.clear();
+        if let Some(audio) = audio_session.as_ref() {
+            audio.drain_packets(&mut audio_packets);
         }
 
         match session.step(33) {
@@ -316,6 +383,14 @@ fn run_windows_worker(
                         }
                         if g.mode == RecorderMode::Armed {
                             g.ring.push(pkt);
+                        }
+                    }
+                    for apkt in audio_packets.drain(..) {
+                        if let Some(writer) = fmp4_writer.as_mut() {
+                            let _ = writer.write_audio_packet(&apkt);
+                        }
+                        if g.mode == RecorderMode::Armed {
+                            g.ring.push(apkt);
                         }
                     }
                     g.stats.buffer_used_bytes = g.ring.used_bytes();
@@ -341,6 +416,7 @@ fn run_windows_worker(
         }
     }
 
+    drop(audio_session);
     if let Some(writer) = fmp4_writer.take() {
         let _ = writer.finish();
         if let Ok(mut g) = shared.lock() {

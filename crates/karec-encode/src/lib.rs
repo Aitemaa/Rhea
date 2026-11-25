@@ -7,6 +7,8 @@ pub mod h264_ipcm;
 pub mod linux;
 
 #[cfg(windows)]
+pub mod win_audio;
+#[cfg(windows)]
 pub mod windows_impl;
 
 pub use engine::{CaptureEngine, scan_recent_clips};

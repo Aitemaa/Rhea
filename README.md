@@ -29,8 +29,9 @@ Karec = **Ka**rel + **rec** (*record*). Same family as [Kavox](https://github.co
 
 - **All modern GPUs, zero vendor lock-in:** automatically probes and prefers zero-copy hardware encode on the active display GPU across **NVIDIA NVENC**, **AMD VCN / AMF**, and **Intel Arc / Iris Xe QuickSync** (H.264, HEVC, AV1) — no NVIDIA App, no Adrenalin overlay, no FFmpeg bundled.
 - **100% anti-cheat safe by construction:** compositor-level capture (`IDXGIOutputDuplication` on Windows, `zwlr_screencopy_manager_v1` / PipeWire on Wayland) and standard `RegisterHotKey` / compositor IPC. Zero DLL injection, zero `OpenProcess` on games, zero `WH_KEYBOARD_LL` hooks, zero topmost game overlays.
-- **Instant replay ring buffer &amp; pure-Rust MP4 muxer:** keeps the last 15–120 s of compressed packets in a strictly capped GOP-aligned RAM ring and flushes `faststart` `.mp4` (`moov` before `mdat`) atomically on hotkey; manual recording streams crash-safe fragmented MP4 (`fMP4`).
-- **Native Windows &amp; Linux Wayland stacks:** raw `windows` Win32 + DXGI + D3D11 + Media Foundation on Windows; pure-Rust `wayrs-client` over `$WAYLAND_DISPLAY` (`xdg-decoration` server-side mode, fractional scale, `poll(2)` 0% idle loop, zero GUI/codec `.so` links) tested live on CachyOS + Niri.
+- **Instant replay ring buffer &amp; pure-Rust MP4 muxer:** keeps the last 15–120 s of compressed video &amp; audio packets in a strictly capped GOP-aligned RAM ring and flushes `faststart` `.mp4` (`moov` before `mdat`) atomically on hotkey; manual recording streams crash-safe fragmented MP4 (`fMP4`).
+- **Native Windows WASAPI audio &amp; device selectors:** captures desktop loopback audio and any Windows microphone via shared-mode WASAPI, resamples/mixes in pure Rust, and encodes 48 kHz stereo AAC-LC via Media Foundation into either **1 Track (Mix)** or **2 Tracks (MP4)** — with clickable **Desktop Output** and **Microphone** selectors right in the HUD.
+- **Native Windows &amp; Linux Wayland stacks:** raw `windows` Win32 + DXGI + D3D11 + WASAPI + Media Foundation on Windows; pure-Rust `wayrs-client` over `$WAYLAND_DISPLAY` (`xdg-decoration` server-side mode, fractional scale, `poll(2)` 0% idle loop, zero GUI/codec `.so` links) tested live on CachyOS + Niri.
 
 Full requirements: [docs/PRD.md](docs/PRD.md).
 
@@ -123,7 +124,7 @@ window-rule {
     match app-id=r#"^karec$"#
     open-floating true
     default-column-width { fixed 540; }
-    default-window-height { fixed 660; }
+    default-window-height { fixed 780; }
 }
 
 binds {

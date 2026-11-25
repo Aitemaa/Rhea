@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::{self, Write};
 
-use karec_core::{EncodedPacket, RingSnapshot, VideoCodec};
+use karec_core::{EncodedPacket, RingSnapshot, TrackKind, VideoCodec};
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
@@ -280,18 +280,24 @@ pub fn mux_faststart_mp4(
         },
     };
 
-    let mut audio_tracks: Vec<(&AudioTrackConfig, Vec<PreparedSample>)> = Vec::new();
+    let mut audio_tracks: Vec<(&AudioTrackConfig, &'static str, Vec<PreparedSample>)> = Vec::new();
     if let Some(acfg) = audio_cfg {
+        let has_both = !snapshot.audio_desktop.is_empty() && !snapshot.audio_mic.is_empty();
         if !snapshot.audio_desktop.is_empty() {
             let samples = collect_audio_samples(&snapshot.audio_desktop, &mut mdat_payload, acfg);
             if !samples.is_empty() {
-                audio_tracks.push((acfg, samples));
+                let label = if has_both {
+                    "Karec Game Audio"
+                } else {
+                    "Karec Audio"
+                };
+                audio_tracks.push((acfg, label, samples));
             }
         }
         if !snapshot.audio_mic.is_empty() {
             let samples = collect_audio_samples(&snapshot.audio_mic, &mut mdat_payload, acfg);
             if !samples.is_empty() {
-                audio_tracks.push((acfg, samples));
+                audio_tracks.push((acfg, "Karec Mic", samples));
             }
         }
     }
@@ -332,25 +338,29 @@ pub fn mux_faststart_mp4(
     Ok(out)
 }
 
+fn audio_duration_ticks(pkt: &EncodedPacket, acfg: &AudioTrackConfig) -> u32 {
+    let default_ticks = match acfg.codec {
+        AudioCodec::AacLc => 1024,
+        AudioCodec::Opus => 960,
+    };
+    if pkt.duration_us > 0 {
+        ((pkt.duration_us as u64 * acfg.sample_rate as u64 + 500_000) / 1_000_000).max(1) as u32
+    } else {
+        default_ticks
+    }
+}
+
 fn collect_audio_samples(
     packets: &[EncodedPacket],
     mdat_payload: &mut Vec<u8>,
     acfg: &AudioTrackConfig,
 ) -> Vec<PreparedSample> {
-    let default_ticks = match acfg.codec {
-        AudioCodec::AacLc => 1024,
-        AudioCodec::Opus => 960,
-    };
     let mut out = Vec::with_capacity(packets.len());
     for pkt in packets {
         if pkt.data.is_empty() {
             continue;
         }
-        let duration_ticks = if pkt.duration_us > 0 {
-            ((pkt.duration_us as u64 * acfg.sample_rate as u64) / 1_000_000).max(1) as u32
-        } else {
-            default_ticks
-        };
+        let duration_ticks = audio_duration_ticks(pkt, acfg);
         let offset = mdat_payload.len() as u64;
         mdat_payload.extend_from_slice(&pkt.data);
         out.push(PreparedSample {
@@ -363,10 +373,20 @@ fn collect_audio_samples(
     out
 }
 
+struct FragmentedAudioTrack {
+    track_id: u32,
+    kind: TrackKind,
+    label: &'static str,
+    cfg: AudioTrackConfig,
+    base_decode_time: u64,
+    pending_samples: Vec<(Vec<u8>, u32, bool)>,
+}
+
 /// Crash-safe fragmented MP4 (`fMP4`) streaming writer for direct-to-disk manual recording.
 pub struct FragmentedMp4Writer<W: Write> {
     writer: W,
     video_cfg: VideoTrackConfig,
+    audio_tracks: Vec<FragmentedAudioTrack>,
     init_written: bool,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
@@ -378,9 +398,39 @@ pub struct FragmentedMp4Writer<W: Write> {
 
 impl<W: Write> FragmentedMp4Writer<W> {
     pub fn new(writer: W, video_cfg: VideoTrackConfig) -> Self {
+        Self::with_audio(writer, video_cfg, Vec::new())
+    }
+
+    pub fn with_audio(
+        writer: W,
+        video_cfg: VideoTrackConfig,
+        audio_tracks: Vec<(TrackKind, AudioTrackConfig)>,
+    ) -> Self {
+        let has_both = audio_tracks.len() > 1;
+        let tracks = audio_tracks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (kind, cfg))| {
+                let label = match kind {
+                    TrackKind::AudioDesktop if has_both => "Karec Game Audio",
+                    TrackKind::AudioDesktop => "Karec Audio",
+                    TrackKind::AudioMic => "Karec Mic",
+                    TrackKind::Video => "Karec Audio",
+                };
+                FragmentedAudioTrack {
+                    track_id: (2 + idx) as u32,
+                    kind,
+                    label,
+                    cfg,
+                    base_decode_time: 0,
+                    pending_samples: Vec::new(),
+                }
+            })
+            .collect();
         Self {
             writer,
             video_cfg,
+            audio_tracks: tracks,
             init_written: false,
             sps: None,
             pps: None,
@@ -421,8 +471,31 @@ impl<W: Write> FragmentedMp4Writer<W> {
         Ok(())
     }
 
+    pub fn write_audio_packet(&mut self, pkt: &EncodedPacket) -> Result<(), MuxError> {
+        if pkt.data.is_empty() {
+            return Ok(());
+        }
+        let Some(track) = self.audio_tracks.iter_mut().find(|t| t.kind == pkt.track) else {
+            return Ok(());
+        };
+        // Avoid accumulating unbounded audio before the first video IDR arrives.
+        if !self.init_written
+            && self.pending_samples.is_empty()
+            && track.pending_samples.len() > 240
+        {
+            track.pending_samples.remove(0);
+        }
+        let ticks = audio_duration_ticks(pkt, &track.cfg);
+        track.pending_samples.push((pkt.data.clone(), ticks, true));
+        Ok(())
+    }
+
     pub fn finish(mut self) -> Result<W, MuxError> {
-        if !self.pending_samples.is_empty() {
+        let has_audio = self
+            .audio_tracks
+            .iter()
+            .any(|t| !t.pending_samples.is_empty());
+        if !self.pending_samples.is_empty() || (self.init_written && has_audio) {
             self.flush_fragment()?;
         }
         self.writer.flush()?;
@@ -468,7 +541,12 @@ impl<W: Write> FragmentedMp4Writer<W> {
             },
         };
         let ftyp = build_ftyp(true);
-        let moov = build_fragmented_moov(&self.video_cfg, &codec_box);
+        let audio_defs: Vec<(u32, &AudioTrackConfig, &'static str)> = self
+            .audio_tracks
+            .iter()
+            .map(|t| (t.track_id, &t.cfg, t.label))
+            .collect();
+        let moov = build_fragmented_moov(&self.video_cfg, &codec_box, &audio_defs);
         self.writer.write_all(&ftyp)?;
         self.writer.write_all(&moov)?;
         self.init_written = true;
@@ -479,33 +557,60 @@ impl<W: Write> FragmentedMp4Writer<W> {
         if !self.init_written {
             if !self.headers_ready() {
                 self.pending_samples.clear();
+                for t in &mut self.audio_tracks {
+                    t.pending_samples.clear();
+                }
                 return Ok(());
             }
             self.write_init_segment()?;
         }
-        if self.pending_samples.is_empty() {
+
+        let has_any = !self.pending_samples.is_empty()
+            || self
+                .audio_tracks
+                .iter()
+                .any(|t| !t.pending_samples.is_empty());
+        if !has_any {
             return Ok(());
         }
 
         let mut mdat_body = Vec::new();
-        for (data, _, _) in &self.pending_samples {
-            mdat_body.extend_from_slice(data);
+        let mut traf_specs: Vec<TrafSpec<'_>> = Vec::new();
+
+        if !self.pending_samples.is_empty() {
+            let off = mdat_body.len();
+            for (data, _, _) in &self.pending_samples {
+                mdat_body.extend_from_slice(data);
+            }
+            traf_specs.push(TrafSpec {
+                track_id: 1,
+                base_decode_time: self.base_decode_time,
+                samples: &self.pending_samples,
+                rel_mdat_offset: off,
+            });
         }
 
-        // Build moof with data_offset pointing into the immediately following mdat payload.
-        let moof_probe = build_moof(
-            self.seq_number,
-            self.base_decode_time,
-            &self.pending_samples,
-            0,
-        );
-        let data_offset = (moof_probe.len() + 8) as i32;
-        let moof = build_moof(
-            self.seq_number,
-            self.base_decode_time,
-            &self.pending_samples,
-            data_offset,
-        );
+        for track in &self.audio_tracks {
+            if !track.pending_samples.is_empty() {
+                let off = mdat_body.len();
+                for (data, _, _) in &track.pending_samples {
+                    mdat_body.extend_from_slice(data);
+                }
+                traf_specs.push(TrafSpec {
+                    track_id: track.track_id,
+                    base_decode_time: track.base_decode_time,
+                    samples: &track.pending_samples,
+                    rel_mdat_offset: off,
+                });
+            }
+        }
+
+        // Two-pass moof build: data_offset is fixed 4-byte i32 per trun, so probe length == final length.
+        let moof_probe = build_moof_multi(self.seq_number, &traf_specs, 0);
+        let mdat_base = (moof_probe.len() + 8) as i32;
+        let moof = build_moof_multi(self.seq_number, &traf_specs, mdat_base);
+        debug_assert_eq!(moof_probe.len(), moof.len());
+
         self.writer.write_all(&moof)?;
         self.writer
             .write_all(&((mdat_body.len() + 8) as u32).to_be_bytes())?;
@@ -516,8 +621,16 @@ impl<W: Write> FragmentedMp4Writer<W> {
         for (_, dur, _) in &self.pending_samples {
             self.base_decode_time = self.base_decode_time.saturating_add(*dur as u64);
         }
-        self.seq_number += 1;
         self.pending_samples.clear();
+
+        for track in &mut self.audio_tracks {
+            for (_, dur, _) in &track.pending_samples {
+                track.base_decode_time = track.base_decode_time.saturating_add(*dur as u64);
+            }
+            track.pending_samples.clear();
+        }
+
+        self.seq_number += 1;
         Ok(())
     }
 }
@@ -709,17 +822,20 @@ fn build_audio_stsd(acfg: &AudioTrackConfig) -> Vec<u8> {
             } else {
                 acfg.config.as_slice()
             };
-            // ESDS descriptor
-            let dec_spec_len = 2 + asc.len();
-            let dec_cfg_len = 15 + dec_spec_len;
-            let es_len = 5 + dec_cfg_len + 3;
-            let mut esds = Vec::with_capacity(es_len + 2);
+            // ESDS descriptor (ISO 14496-1):
+            //   ES_DescrTag (0x03): 3 bytes header (ES_ID:2 + flags:1)
+            //     + DecoderConfigDescrTag (0x04): 2 bytes tag/len + 13 bytes fixed + DecSpecificInfoTag (2 + asc.len())
+            //     + SLConfigDescrTag (0x06): 3 bytes (0x06, 0x01, 0x02)
+            let dec_spec_total = 2 + asc.len();
+            let dec_cfg_body_len = 13 + dec_spec_total;
+            let es_body_len = 3 + (2 + dec_cfg_body_len) + 3;
+            let mut esds = Vec::with_capacity(2 + es_body_len);
             esds.push(0x03); // ES_DescrTag
-            esds.push(es_len as u8);
+            esds.push(es_body_len as u8);
             esds.extend_from_slice(&1u16.to_be_bytes()); // ES_ID
             esds.push(0x00); // flags
             esds.push(0x04); // DecoderConfigDescrTag
-            esds.push(dec_cfg_len as u8);
+            esds.push(dec_cfg_body_len as u8);
             esds.push(0x40); // MPEG-4 Audio
             esds.push(0x15); // AudioStream
             esds.extend_from_slice(&[0, 0, 0]); // bufferSizeDB
@@ -731,6 +847,7 @@ fn build_audio_stsd(acfg: &AudioTrackConfig) -> Vec<u8> {
             esds.push(0x06); // SLConfigDescrTag
             esds.push(0x01);
             esds.push(0x02);
+            debug_assert_eq!(esds.len(), 2 + es_body_len);
             (*b"mp4a", full_box(b"esds", 0, 0, &esds))
         }
         AudioCodec::Opus => {
@@ -829,7 +946,7 @@ fn build_moov(
     video_cfg: &VideoTrackConfig,
     codec_box: &VideoCodecBox,
     video_samples: &[PreparedSample],
-    audio_tracks: &[(&AudioTrackConfig, Vec<PreparedSample>)],
+    audio_tracks: &[(&AudioTrackConfig, &'static str, Vec<PreparedSample>)],
     mdat_data_offset: u64,
 ) -> Vec<u8> {
     let video_dur: u64 = video_samples.iter().map(|s| s.duration_ticks as u64).sum();
@@ -869,7 +986,7 @@ fn build_moov(
     moov_body.extend_from_slice(&mp4_box(b"trak", &v_trak));
 
     // Audio tracks (track_id = 2, 3, ...)
-    for (idx, (acfg, samples)) in audio_tracks.iter().enumerate() {
+    for (idx, (acfg, label, samples)) in audio_tracks.iter().enumerate() {
         let track_id = (2 + idx) as u32;
         let audio_dur: u64 = samples.iter().map(|s| s.duration_ticks as u64).sum();
         let mvhd_dur = (audio_dur * VIDEO_TIMESCALE as u64) / acfg.sample_rate.max(1) as u64;
@@ -891,14 +1008,7 @@ fn build_moov(
             acfg.sample_rate.max(AUDIO_TIMESCALE),
             audio_dur,
         ));
-        a_mdia.extend_from_slice(&build_hdlr(
-            b"soun",
-            if idx == 0 {
-                b"Karec Game Audio"
-            } else {
-                b"Karec Mic"
-            },
-        ));
+        a_mdia.extend_from_slice(&build_hdlr(b"soun", label.as_bytes()));
         a_mdia.extend_from_slice(&mp4_box(b"minf", &a_minf));
 
         let mut a_trak = Vec::new();
@@ -910,9 +1020,14 @@ fn build_moov(
     mp4_box(b"moov", &moov_body)
 }
 
-fn build_fragmented_moov(video_cfg: &VideoTrackConfig, codec_box: &VideoCodecBox) -> Vec<u8> {
+fn build_fragmented_moov(
+    video_cfg: &VideoTrackConfig,
+    codec_box: &VideoCodecBox,
+    audio_tracks: &[(u32, &AudioTrackConfig, &'static str)],
+) -> Vec<u8> {
+    let next_track_id = (2 + audio_tracks.len()) as u32;
     let mut moov_body = Vec::new();
-    moov_body.extend_from_slice(&build_mvhd(VIDEO_TIMESCALE, 0, 2));
+    moov_body.extend_from_slice(&build_mvhd(VIDEO_TIMESCALE, 0, next_track_id));
 
     let empty = full_box(b"stts", 0, 0, &0u32.to_be_bytes());
     let empty_stsc = full_box(b"stsc", 0, 0, &0u32.to_be_bytes());
@@ -941,58 +1056,108 @@ fn build_fragmented_moov(video_cfg: &VideoTrackConfig, codec_box: &VideoCodecBox
     v_trak.extend_from_slice(&mp4_box(b"mdia", &v_mdia));
     moov_body.extend_from_slice(&mp4_box(b"trak", &v_trak));
 
-    // mvex -> trex
-    let mut trex_p = Vec::with_capacity(20);
-    trex_p.extend_from_slice(&1u32.to_be_bytes()); // track_ID
-    trex_p.extend_from_slice(&1u32.to_be_bytes()); // default_sample_description_index
-    trex_p.extend_from_slice(&(VIDEO_TIMESCALE / video_cfg.fps.max(1)).to_be_bytes());
-    trex_p.extend_from_slice(&0u32.to_be_bytes());
-    trex_p.extend_from_slice(&0u32.to_be_bytes());
-    let mvex = mp4_box(b"mvex", &full_box(b"trex", 0, 0, &trex_p));
+    // Audio track definitions in fragmented moov.
+    for &(track_id, acfg, label) in audio_tracks {
+        let mut a_stbl = Vec::new();
+        a_stbl.extend_from_slice(&build_audio_stsd(acfg));
+        a_stbl.extend_from_slice(&empty);
+        a_stbl.extend_from_slice(&empty_stsc);
+        a_stbl.extend_from_slice(&empty_stsz);
+        a_stbl.extend_from_slice(&empty_stco);
+
+        let mut a_minf = Vec::new();
+        a_minf.extend_from_slice(&full_box(b"smhd", 0, 0, &[0u8; 4]));
+        a_minf.extend_from_slice(&build_dinf());
+        a_minf.extend_from_slice(&mp4_box(b"stbl", &a_stbl));
+
+        let mut a_mdia = Vec::new();
+        a_mdia.extend_from_slice(&build_mdhd(acfg.sample_rate.max(AUDIO_TIMESCALE), 0));
+        a_mdia.extend_from_slice(&build_hdlr(b"soun", label.as_bytes()));
+        a_mdia.extend_from_slice(&mp4_box(b"minf", &a_minf));
+
+        let mut a_trak = Vec::new();
+        a_trak.extend_from_slice(&build_tkhd(track_id, 0, 0, 0, true));
+        a_trak.extend_from_slice(&mp4_box(b"mdia", &a_mdia));
+        moov_body.extend_from_slice(&mp4_box(b"trak", &a_trak));
+    }
+
+    // mvex -> trex per track
+    let mut mvex_body = Vec::new();
+    let mut v_trex = Vec::with_capacity(20);
+    v_trex.extend_from_slice(&1u32.to_be_bytes()); // track_ID
+    v_trex.extend_from_slice(&1u32.to_be_bytes()); // default_sample_description_index
+    v_trex.extend_from_slice(&(VIDEO_TIMESCALE / video_cfg.fps.max(1)).to_be_bytes());
+    v_trex.extend_from_slice(&0u32.to_be_bytes());
+    v_trex.extend_from_slice(&0u32.to_be_bytes());
+    mvex_body.extend_from_slice(&full_box(b"trex", 0, 0, &v_trex));
+
+    for &(track_id, acfg, _) in audio_tracks {
+        let default_dur: u32 = match acfg.codec {
+            AudioCodec::AacLc => 1024,
+            AudioCodec::Opus => 960,
+        };
+        let mut a_trex = Vec::with_capacity(20);
+        a_trex.extend_from_slice(&track_id.to_be_bytes());
+        a_trex.extend_from_slice(&1u32.to_be_bytes());
+        a_trex.extend_from_slice(&default_dur.to_be_bytes());
+        a_trex.extend_from_slice(&0u32.to_be_bytes());
+        a_trex.extend_from_slice(&0x0200_0000u32.to_be_bytes()); // sync sample
+        mvex_body.extend_from_slice(&full_box(b"trex", 0, 0, &a_trex));
+    }
+
+    let mvex = mp4_box(b"mvex", &mvex_body);
     moov_body.extend_from_slice(&mvex);
 
     mp4_box(b"moov", &moov_body)
 }
 
-fn build_moof(
-    seq_number: u32,
+struct TrafSpec<'a> {
+    track_id: u32,
     base_decode_time: u64,
-    samples: &[(Vec<u8>, u32, bool)],
-    data_offset: i32,
+    samples: &'a [(Vec<u8>, u32, bool)],
+    rel_mdat_offset: usize,
+}
+
+fn build_moof_multi(
+    seq_number: u32,
+    traf_specs: &[TrafSpec<'_>],
+    mdat_base_offset: i32,
 ) -> Vec<u8> {
     let mfhd = full_box(b"mfhd", 0, 0, &seq_number.to_be_bytes());
-    // tfhd: default-base-is-moof (0x020000)
-    let tfhd = full_box(b"tfhd", 0, 0x02_0000, &1u32.to_be_bytes());
-    let tfdt = full_box(b"tfdt", 1, 0, &base_decode_time.to_be_bytes());
-
-    // trun flags: data-offset-present (0x01) | sample-duration (0x100) | sample-size (0x200) | sample-flags (0x400)
-    let mut trun_p = Vec::with_capacity(8 + samples.len() * 12);
-    trun_p.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-    trun_p.extend_from_slice(&data_offset.to_be_bytes());
-    for (data, dur, is_key) in samples {
-        trun_p.extend_from_slice(&dur.to_be_bytes());
-        trun_p.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let flags: u32 = if *is_key { 0x0200_0000 } else { 0x0101_0000 };
-        trun_p.extend_from_slice(&flags.to_be_bytes());
-    }
-    let trun = full_box(b"trun", 0, 0x00_0701, &trun_p);
-
-    let mut traf_p = Vec::new();
-    traf_p.extend_from_slice(&tfhd);
-    traf_p.extend_from_slice(&tfdt);
-    traf_p.extend_from_slice(&trun);
-    let traf = mp4_box(b"traf", &traf_p);
-
     let mut moof_p = Vec::new();
     moof_p.extend_from_slice(&mfhd);
-    moof_p.extend_from_slice(&traf);
+
+    for spec in traf_specs {
+        // tfhd: default-base-is-moof (0x020000)
+        let tfhd = full_box(b"tfhd", 0, 0x02_0000, &spec.track_id.to_be_bytes());
+        let tfdt = full_box(b"tfdt", 1, 0, &spec.base_decode_time.to_be_bytes());
+        let data_offset = mdat_base_offset + spec.rel_mdat_offset as i32;
+
+        // trun flags: data-offset-present (0x01) | sample-duration (0x100) | sample-size (0x200) | sample-flags (0x400)
+        let mut trun_p = Vec::with_capacity(8 + spec.samples.len() * 12);
+        trun_p.extend_from_slice(&(spec.samples.len() as u32).to_be_bytes());
+        trun_p.extend_from_slice(&data_offset.to_be_bytes());
+        for (data, dur, is_key) in spec.samples {
+            trun_p.extend_from_slice(&dur.to_be_bytes());
+            trun_p.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let flags: u32 = if *is_key { 0x0200_0000 } else { 0x0101_0000 };
+            trun_p.extend_from_slice(&flags.to_be_bytes());
+        }
+        let trun = full_box(b"trun", 0, 0x00_0701, &trun_p);
+
+        let mut traf_p = Vec::new();
+        traf_p.extend_from_slice(&tfhd);
+        traf_p.extend_from_slice(&tfdt);
+        traf_p.extend_from_slice(&trun);
+        moof_p.extend_from_slice(&mp4_box(b"traf", &traf_p));
+    }
+
     mp4_box(b"moof", &moof_p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use karec_core::TrackKind;
 
     /// Minimal valid H.264 Baseline 16x16 SPS + PPS + I-PCM IDR slice (decodable by FFmpeg/browsers).
     fn sample_h264_idr_16x16() -> Vec<u8> {
@@ -1073,6 +1238,41 @@ mod tests {
     }
 
     #[test]
+    fn aac_esds_descriptor_lengths_match_exact_payload() {
+        let stsd = build_audio_stsd(&AudioTrackConfig::default());
+        let esds_pos = stsd
+            .windows(4)
+            .position(|w| w == b"esds")
+            .expect("esds box present");
+        let box_start = esds_pos - 4;
+        let box_len =
+            u32::from_be_bytes(stsd[box_start..box_start + 4].try_into().unwrap()) as usize;
+        // FullBox header = 12 bytes (size:4, fourcc:4, version+flags:4)
+        let desc = &stsd[box_start + 12..box_start + box_len];
+        assert_eq!(desc[0], 0x03); // ES_DescrTag
+        assert_eq!(desc[1] as usize + 2, desc.len());
+        assert_eq!(desc[5], 0x04); // DecoderConfigDescrTag
+        let dec_cfg_len = desc[6] as usize;
+        // After 0x04 (2 bytes) + dec_cfg_len bytes comes SLConfigDescrTag (0x06, 0x01, 0x02)
+        assert_eq!(5 + 2 + dec_cfg_len + 3, desc.len());
+        assert_eq!(&desc[desc.len() - 3..], &[0x06, 0x01, 0x02]);
+    }
+
+    #[test]
+    fn audio_duration_rounds_to_1024_ticks_at_48khz() {
+        let cfg = AudioTrackConfig::default();
+        let pkt = EncodedPacket {
+            track: TrackKind::AudioDesktop,
+            pts_us: 0,
+            dts_us: 0,
+            duration_us: 21_333,
+            is_keyframe: true,
+            data: vec![0xDE, 0x04],
+        };
+        assert_eq!(audio_duration_ticks(&pkt, &cfg), 1024);
+    }
+
+    #[test]
     fn fragmented_writer_emits_moof_and_mdat() {
         let idr = sample_h264_idr_16x16();
         let mut buf = Vec::new();
@@ -1106,5 +1306,72 @@ mod tests {
             pos += sz;
         }
         assert_eq!(boxes, vec!["ftyp", "moov", "moof", "mdat"]);
+    }
+
+    #[test]
+    fn fragmented_writer_supports_dual_audio_tracks() {
+        let idr = sample_h264_idr_16x16();
+        let mut buf = Vec::new();
+        let mut writer = FragmentedMp4Writer::with_audio(
+            &mut buf,
+            VideoTrackConfig {
+                codec: VideoCodec::H264,
+                width: 16,
+                height: 16,
+                fps: 60,
+            },
+            vec![
+                (TrackKind::AudioDesktop, AudioTrackConfig::default()),
+                (TrackKind::AudioMic, AudioTrackConfig::default()),
+            ],
+        );
+        writer
+            .write_video_packet(&EncodedPacket {
+                track: TrackKind::Video,
+                pts_us: 0,
+                dts_us: 0,
+                duration_us: 16_667,
+                is_keyframe: true,
+                data: idr,
+            })
+            .unwrap();
+        writer
+            .write_audio_packet(&EncodedPacket {
+                track: TrackKind::AudioDesktop,
+                pts_us: 0,
+                dts_us: 0,
+                duration_us: 21_333,
+                is_keyframe: true,
+                data: vec![0xDE, 0x04, 0x00, 0x26],
+            })
+            .unwrap();
+        writer
+            .write_audio_packet(&EncodedPacket {
+                track: TrackKind::AudioMic,
+                pts_us: 0,
+                dts_us: 0,
+                duration_us: 21_333,
+                is_keyframe: true,
+                data: vec![0xDE, 0x04, 0x00, 0x27],
+            })
+            .unwrap();
+        writer.finish().unwrap();
+
+        let mut pos = 0usize;
+        let mut boxes = Vec::new();
+        let mut moof_slice: &[u8] = &[];
+        while pos + 8 <= buf.len() {
+            let sz = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            let tag = std::str::from_utf8(&buf[pos + 4..pos + 8]).unwrap();
+            if tag == "moof" {
+                moof_slice = &buf[pos..pos + sz];
+            }
+            boxes.push(tag.to_string());
+            pos += sz;
+        }
+        assert_eq!(boxes, vec!["ftyp", "moov", "moof", "mdat"]);
+        // Expect 3 traf boxes inside moof (video + desktop audio + mic audio).
+        let traf_count = moof_slice.windows(4).filter(|w| w == b"traf").count();
+        assert_eq!(traf_count, 3);
     }
 }

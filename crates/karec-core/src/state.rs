@@ -133,6 +133,8 @@ pub enum UiAction {
     ToggleDesktopAudio,
     ToggleMicAudio,
     ToggleAudioMixMode,
+    CycleDesktopAudioDevice,
+    CycleMicDevice,
     OpenClipsFolder,
     OpenClip(usize),
     DeleteClip(usize),
@@ -258,15 +260,28 @@ impl AppState {
             }
             UiAction::ToggleDesktopAudio => {
                 self.config.desktop_audio_enabled = !self.config.desktop_audio_enabled;
+                self.stats.buffer_cap_bytes = self.config.ring_budget_bytes();
             }
             UiAction::ToggleMicAudio => {
                 self.config.mic_enabled = !self.config.mic_enabled;
+                self.stats.buffer_cap_bytes = self.config.ring_budget_bytes();
             }
             UiAction::ToggleAudioMixMode => {
                 self.config.audio_mix_mode = match self.config.audio_mix_mode {
                     AudioMixMode::SingleMixed => AudioMixMode::DualTrack,
                     AudioMixMode::DualTrack => AudioMixMode::SingleMixed,
                 };
+                self.stats.buffer_cap_bytes = self.config.ring_budget_bytes();
+            }
+            UiAction::CycleDesktopAudioDevice => {
+                let devices = &self.probe.audio_outputs;
+                self.config.desktop_audio_device_id =
+                    cycle_optional_device_id(&self.config.desktop_audio_device_id, devices);
+            }
+            UiAction::CycleMicDevice => {
+                let devices = &self.probe.audio_inputs;
+                self.config.mic_device_id =
+                    cycle_optional_device_id(&self.config.mic_device_id, devices);
             }
             UiAction::ToggleShortcuts => {
                 self.show_shortcuts = !self.show_shortcuts;
@@ -303,6 +318,66 @@ impl AppState {
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| id.clone()),
         }
+    }
+
+    pub fn desktop_audio_device_label(&self) -> String {
+        audio_device_selection_label(
+            self.config.desktop_audio_device_id.as_deref(),
+            &self.probe.audio_outputs,
+            "System Output",
+        )
+    }
+
+    pub fn mic_device_label(&self) -> String {
+        audio_device_selection_label(
+            self.config.mic_device_id.as_deref(),
+            &self.probe.audio_inputs,
+            "System Microphone",
+        )
+    }
+}
+
+fn cycle_optional_device_id(
+    current: &Option<String>,
+    devices: &[crate::gpu::AudioDeviceInfo],
+) -> Option<String> {
+    if devices.is_empty() {
+        return None;
+    }
+    match current {
+        None => Some(devices[0].id.clone()),
+        Some(cur) => {
+            let idx = devices.iter().position(|d| &d.id == cur);
+            match idx {
+                Some(i) if i + 1 < devices.len() => Some(devices[i + 1].id.clone()),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn audio_device_selection_label(
+    selected_id: Option<&str>,
+    devices: &[crate::gpu::AudioDeviceInfo],
+    fallback_default: &str,
+) -> String {
+    match selected_id {
+        None => {
+            if let Some(def) = devices
+                .iter()
+                .find(|d| d.is_default)
+                .or_else(|| devices.first())
+            {
+                format!("Default ({})", def.name)
+            } else {
+                format!("Default ({fallback_default})")
+            }
+        }
+        Some(id) => devices
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| format!("Default ({fallback_default})")),
     }
 }
 

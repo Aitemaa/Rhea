@@ -5,7 +5,7 @@ window-rule {
     match app-id=r#"^karec$"#
     open-floating true
     default-column-width { fixed 560; }
-    default-window-height { fixed 710; }
+    default-window-height { fixed 780; }
 }
 
 binds {
