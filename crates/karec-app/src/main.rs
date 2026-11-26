@@ -81,7 +81,8 @@ fn main() {
                 }
                 return;
             }
-            "save" | "record" | "toggle-arm" | "arm" | "status" | "quit" => {
+            "save" | "record" | "toggle-replay" | "replay" | "toggle-arm" | "arm" | "status"
+            | "quit" => {
                 attach_parent_console_if_cli();
                 let res = send_ipc(first);
                 match res {
@@ -131,14 +132,14 @@ fn print_help() {
     println!(
         "karec {} — Instant native replay & game clip recorder (NVIDIA, AMD, Intel Arc)\n\n\
          USAGE:\n  \
-           karec                                     Launch GUI\n  \
-           karec --minimized                         Launch armed in background\n  \
-           karec probe [--json]                      Enumerate GPUs & hardware video encoders\n  \
-           karec save | record | toggle-arm | quit   Send IPC command to running instance\n  \
-           karec status                              Query live status JSON via IPC\n  \
-           karec --bench-startup                     Print cold-start & private RAM JSON\n  \
+           karec                                         Launch GUI\n  \
+           karec --minimized                             Launch with replay buffer active in background\n  \
+           karec probe [--json]                          Enumerate GPUs & hardware video encoders\n  \
+           karec save | record | toggle-replay | quit    Send IPC command (alias: toggle-arm)\n  \
+           karec status                                  Query live status JSON via IPC\n  \
+           karec --bench-startup                         Print cold-start & private RAM JSON\n  \
            karec --screenshot <out.png> [--light] [--shortcuts]\n  \
-           karec --version                           Print version",
+           karec --version                               Print version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -301,7 +302,7 @@ fn run_screenshot(args: &[String]) -> Result<(), String> {
     state.stats.dropped_frames = 0;
     state.stats.buffer_used_bytes = 38_900_000;
     state.stats.buffer_cap_bytes = 45_000_000;
-    state.stats.buffer_duration_secs = 30.0;
+    state.stats.buffer_duration_secs = 26.0;
     state.recent_clips = vec![
         RecentClip {
             file_name: "Karec_2026-11-24_21-12-08.mp4".into(),
@@ -323,6 +324,13 @@ fn run_screenshot(args: &[String]) -> Result<(), String> {
             size_bytes: 21_700_000,
             duration_secs: 15.0,
             timestamp_label: "58m ago".into(),
+        },
+        RecentClip {
+            file_name: "Karec_2026-11-24_19-41-05.mp4".into(),
+            path: PathBuf::from("~/Videos/Karec/Karec_2026-11-24_19-41-05.mp4"),
+            size_bytes: 41_100_000,
+            duration_secs: 30.0,
+            timestamp_label: "1h ago".into(),
         },
     ];
     state.show_shortcuts = shortcuts;

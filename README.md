@@ -38,11 +38,11 @@ Full requirements: [docs/PRD.md](docs/PRD.md).
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/karec-dark.png" alt="Karec dark theme control HUD on CachyOS + Niri with Intel hardware encoder telemetry" width="72%">
+  <img src="docs/screenshots/karec-dark.png" alt="Karec dark theme studio deck on CachyOS + Niri with live ring-buffer monitor and capture inspector" width="84%">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/karec-light.png" alt="Karec light theme control HUD with replay buffer bar and recent clips" width="72%">
+  <img src="docs/screenshots/karec-light.png" alt="Karec light theme studio deck with GOP ring timeline, audio channel strips, and recent clips" width="84%">
 </p>
 
 <sub>Rendered offscreen by Karec's own renderer (<code>karec --screenshot docs/screenshots/karec-dark.png</code> and <code>--light</code>).</sub>
@@ -63,7 +63,7 @@ Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe)
 
 | Window Key | Global / Niri Bind | Action |
 | :--- | :--- | :--- |
-| `Space` | `Alt+F8` / `karec toggle-arm` | Arm or disarm instant replay buffer |
+| `Space` | `Alt+F8` / `karec toggle-replay` | Start or stop instant replay buffer |
 | `S` | `Alt+F10` / `karec save` | Save replay buffer to `faststart` `.mp4` |
 | `R` | `Alt+F9` / `karec record` | Start or stop manual recording |
 | `M` | `Alt+M` | Toggle microphone mute |
@@ -76,11 +76,11 @@ Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe)
 
 ```bash
 karec                                          # launch control window
-karec --minimized                              # start armed in background (tray / IPC)
+karec --minimized                              # start replay buffer in background (tray / IPC)
 karec probe [--json]                           # list displays, GPUs (NVIDIA/AMD/Intel), HW encoders
 karec save                                     # IPC: flush replay buffer to .mp4
 karec record                                   # IPC: toggle manual recording
-karec toggle-arm                               # IPC: arm/disarm replay buffer
+karec toggle-replay                            # IPC: start/stop replay buffer (alias: toggle-arm)
 karec status                                   # IPC: print live recorder status
 karec quit                                     # IPC: clean shutdown
 karec --version                                # print version
@@ -123,14 +123,14 @@ Optional Niri snippet (see [`packaging/niri/karec.kdl`](packaging/niri/karec.kdl
 window-rule {
     match app-id=r#"^karec$"#
     open-floating true
-    default-column-width { fixed 540; }
-    default-window-height { fixed 780; }
+    default-column-width { fixed 716; }
+    default-window-height { fixed 548; }
 }
 
 binds {
     Alt+F10 { spawn "karec" "save"; }
     Alt+F9  { spawn "karec" "record"; }
-    Alt+F8  { spawn "karec" "toggle-arm"; }
+    Alt+F8  { spawn "karec" "toggle-replay"; }
 }
 ```
 

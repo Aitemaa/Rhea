@@ -540,7 +540,7 @@ fn ipc_pipe_loop(hwnd_raw: usize) {
             let code = match cmd.as_str() {
                 "save" => Some(IPC_CMD_SAVE),
                 "record" => Some(IPC_CMD_RECORD),
-                "toggle-arm" | "arm" => Some(IPC_CMD_ARM),
+                "toggle-replay" | "replay" | "toggle-arm" | "arm" => Some(IPC_CMD_ARM),
                 "quit" => Some(IPC_CMD_QUIT),
                 _ => None,
             };

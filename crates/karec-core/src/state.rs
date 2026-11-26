@@ -18,7 +18,7 @@ impl RecorderMode {
     pub const fn badge_label(self) -> &'static str {
         match self {
             Self::Idle => "IDLE",
-            Self::Armed => "ARMED",
+            Self::Armed => "REPLAY",
             Self::Recording => "REC",
             Self::Flushing => "SAVING",
         }
@@ -80,7 +80,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         key: "Space",
         global: "Alt+F8",
-        description: "Arm or disarm instant replay buffer",
+        description: "Start or stop instant replay buffer",
     },
     ShortcutEntry {
         key: "S",
@@ -305,9 +305,9 @@ impl AppState {
                 if let Some(sel) = &self.selected_encoder
                     && let Some(adapter) = &sel.adapter
                 {
-                    format!("Auto ({})", adapter.name)
+                    format!("Auto · {}", adapter.name)
                 } else {
-                    "Auto (Match Display GPU)".into()
+                    "Auto · Display GPU".into()
                 }
             }
             GpuPreference::Adapter(id) => self
@@ -368,16 +368,16 @@ fn audio_device_selection_label(
                 .find(|d| d.is_default)
                 .or_else(|| devices.first())
             {
-                format!("Default ({})", def.name)
+                format!("Default · {}", def.name)
             } else {
-                format!("Default ({fallback_default})")
+                format!("Default · {fallback_default}")
             }
         }
         Some(id) => devices
             .iter()
             .find(|d| d.id == id)
             .map(|d| d.name.clone())
-            .unwrap_or_else(|| format!("Default ({fallback_default})")),
+            .unwrap_or_else(|| format!("Default · {fallback_default}")),
     }
 }
 

@@ -351,7 +351,7 @@ pub fn run_linux_gui(
     let xdg_toplevel = xdg_surface.get_toplevel_with_cb(&mut conn, xdg_toplevel_cb);
     xdg_toplevel.set_app_id(&mut conn, c"karec".to_owned());
     xdg_toplevel.set_title(&mut conn, c"Karec".to_owned());
-    xdg_toplevel.set_min_size(&mut conn, 460, 620);
+    xdg_toplevel.set_min_size(&mut conn, 660, 520);
 
     // Request Server-Side Decorations so Niri (`prefer-no-csd`) tiles/floats Karec cleanly.
     if let Ok(deco_mgr) = conn.bind_singleton::<ZxdgDecorationManagerV1>(1..=1) {
@@ -491,7 +491,7 @@ fn handle_ipc_request(app: &mut WaylandApp, cmd: &str) -> String {
             app.handle_action(UiAction::ToggleRecord);
             format!("{}\n", app.state.mode.badge_label())
         }
-        "toggle-arm" | "arm" => {
+        "toggle-replay" | "replay" | "toggle-arm" | "arm" => {
             app.handle_action(UiAction::ToggleArm);
             format!("{}\n", app.state.mode.badge_label())
         }

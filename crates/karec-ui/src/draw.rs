@@ -292,9 +292,175 @@ impl<'a> Canvas<'a> {
         self.draw_text(text, x, y, size_px, weight, color);
     }
 
-    /// Draws Karec's miniature split-K + concentric red REC badge inside a `size x size` tile.
+    pub fn fill_bottom_round_rect(&mut self, r: Rect, radius: f32, color: Color) {
+        let Some(path) = partial_rounded_rect_path(
+            r.x * self.scale,
+            r.y * self.scale,
+            r.w * self.scale,
+            r.h * self.scale,
+            0.0,
+            radius * self.scale,
+        ) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(Self::skia_color(color));
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    pub fn fill_top_round_rect(&mut self, r: Rect, radius: f32, color: Color) {
+        let Some(path) = partial_rounded_rect_path(
+            r.x * self.scale,
+            r.y * self.scale,
+            r.w * self.scale,
+            r.h * self.scale,
+            radius * self.scale,
+            0.0,
+        ) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(Self::skia_color(color));
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    pub fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: Color) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(p0.0 * self.scale, p0.1 * self.scale);
+        pb.line_to(p1.0 * self.scale, p1.1 * self.scale);
+        pb.line_to(p2.0 * self.scale, p2.1 * self.scale);
+        pb.close();
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(Self::skia_color(color));
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    pub fn stroke_polyline(&mut self, pts: &[(f32, f32)], width: f32, color: Color) {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0 * self.scale, pts[0].1 * self.scale);
+        for &(x, y) in &pts[1..] {
+            pb.line_to(x * self.scale, y * self.scale);
+        }
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(Self::skia_color(color));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: width * self.scale,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_rad: f32,
+        end_rad: f32,
+        width: f32,
+        color: Color,
+    ) {
+        let steps = 20usize;
+        let mut pb = PathBuilder::new();
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let a = start_rad + (end_rad - start_rad) * t;
+            let x = (cx + radius * a.cos()) * self.scale;
+            let y = (cy + radius * a.sin()) * self.scale;
+            if i == 0 {
+                pb.move_to(x, y);
+            } else {
+                pb.line_to(x, y);
+            }
+        }
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(Self::skia_color(color));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: width * self.scale,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    pub fn fit_text_ellipsis(
+        &self,
+        text: &str,
+        max_w: f32,
+        size_px: f32,
+        weight: FontWeight,
+    ) -> String {
+        if self.measure_text(text, size_px, weight) <= max_w {
+            return text.to_string();
+        }
+        let ell_w = self.measure_text("…", size_px, weight);
+        if max_w <= ell_w {
+            return "…".to_string();
+        }
+        let mut out = String::new();
+        for ch in text.chars() {
+            let mut cand = out.clone();
+            cand.push(ch);
+            if self.measure_text(&cand, size_px, weight) + ell_w > max_w {
+                break;
+            }
+            out = cand;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+        out
+    }
+
+    /// Draws Karec's miniature split-K + replay arc + concentric red tally inside a `size x size` tile.
     pub fn draw_karec_mark(&mut self, x: f32, y: f32, size: f32, tile_color: Color, red: Color) {
         self.fill_round_rect(Rect::new(x, y, size, size), size * 0.22, tile_color);
+        let arc_col = Color::rgb(0x4A, 0x4A, 0x4A);
+        self.stroke_arc(
+            x + size * 0.50,
+            y + size * 0.50,
+            size * 0.37,
+            -1.15,
+            4.28,
+            (size * 0.042).max(1.0),
+            arc_col,
+        );
         let k_col = Color::rgb(255, 255, 255);
         let sw = (size * 0.082).max(1.5);
         let x_stem = x + size * 0.31;
@@ -313,21 +479,49 @@ impl<'a> Canvas<'a> {
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    partial_rounded_rect_path(x, y, w, h, r, r)
+}
+
+fn partial_rounded_rect_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r_top: f32,
+    r_bot: f32,
+) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    let k = r * 0.552_284_8;
+    let rt = r_top.min(w * 0.5).min(h * 0.5).max(0.0);
+    let rb = r_bot.min(w * 0.5).min(h * 0.5).max(0.0);
+    let kt = rt * 0.552_284_8;
+    let kb = rb * 0.552_284_8;
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.move_to(x + rt, y);
+    pb.line_to(x + w - rt, y);
+    if rt > 0.0 {
+        pb.cubic_to(x + w - rt + kt, y, x + w, y + rt - kt, x + w, y + rt);
+    }
+    pb.line_to(x + w, y + h - rb);
+    if rb > 0.0 {
+        pb.cubic_to(
+            x + w,
+            y + h - rb + kb,
+            x + w - rb + kb,
+            y + h,
+            x + w - rb,
+            y + h,
+        );
+    }
+    pb.line_to(x + rb, y + h);
+    if rb > 0.0 {
+        pb.cubic_to(x + rb - kb, y + h, x, y + h - rb + kb, x, y + h - rb);
+    }
+    pb.line_to(x, y + rt);
+    if rt > 0.0 {
+        pb.cubic_to(x, y + rt - kt, x + rt - kt, y, x + rt, y);
+    }
     pb.close();
     pb.finish()
 }

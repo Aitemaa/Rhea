@@ -4,12 +4,12 @@
 window-rule {
     match app-id=r#"^karec$"#
     open-floating true
-    default-column-width { fixed 560; }
-    default-window-height { fixed 780; }
+    default-column-width { fixed 716; }
+    default-window-height { fixed 548; }
 }
 
 binds {
     Alt+F10 hotkey-overlay-title="Karec: Save instant replay clip" { spawn "karec" "save"; }
     Alt+F9  hotkey-overlay-title="Karec: Toggle manual recording"  { spawn "karec" "record"; }
-    Alt+F8  hotkey-overlay-title="Karec: Toggle replay buffer"     { spawn "karec" "toggle-arm"; }
+    Alt+F8  hotkey-overlay-title="Karec: Toggle replay buffer"     { spawn "karec" "toggle-replay"; }
 }
