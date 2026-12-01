@@ -166,6 +166,8 @@ impl KarecConfig {
     pub const REPLAY_CHOICES: [u32; 4] = [15, 30, 60, 120];
     pub const BITRATE_CHOICES_KBPS: [u32; 4] = [6_000, 12_000, 20_000, 35_000];
     pub const FPS_CHOICES: [u32; 2] = [30, 60];
+    /// Maximum software recording gain percentage (100% = unity, 200% = +6 dB boost).
+    pub const MAX_AUDIO_VOLUME_PCT: u8 = 200;
 
     /// Computes strict ring-buffer byte budget from bitrate + audio + 15% GOP headroom.
     pub fn ring_budget_bytes(&self) -> usize {
@@ -298,7 +300,7 @@ impl KarecConfig {
                 }
                 "desktop_volume_pct" => {
                     if let Ok(n) = val.parse::<u8>() {
-                        cfg.desktop_volume_pct = n.min(100);
+                        cfg.desktop_volume_pct = n.min(Self::MAX_AUDIO_VOLUME_PCT);
                     }
                 }
                 "mic_enabled" => {
@@ -312,7 +314,7 @@ impl KarecConfig {
                 }
                 "mic_volume_pct" => {
                     if let Ok(n) = val.parse::<u8>() {
-                        cfg.mic_volume_pct = n.min(100);
+                        cfg.mic_volume_pct = n.min(Self::MAX_AUDIO_VOLUME_PCT);
                     }
                 }
                 "audio_mix_mode" => {
@@ -433,6 +435,13 @@ mod tests {
         let toml = cfg.to_toml();
         let parsed = KarecConfig::from_toml(&toml);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn audio_volume_pct_supports_boost_and_clamps_to_max() {
+        let parsed = KarecConfig::from_toml("desktop_volume_pct = 150\nmic_volume_pct = 250\n");
+        assert_eq!(parsed.desktop_volume_pct, 150);
+        assert_eq!(parsed.mic_volume_pct, KarecConfig::MAX_AUDIO_VOLUME_PCT);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use tiny_skia::Pixmap;
 use crate::draw::{Canvas, FontWeight, Rect};
 
 pub const DEFAULT_WIDTH: u32 = 716;
-pub const DEFAULT_HEIGHT: u32 = 548;
+pub const DEFAULT_HEIGHT: u32 = 572;
 
 const HEADER_H: f32 = 46.0;
 const RADIUS_SM: f32 = 7.0;
@@ -28,9 +28,48 @@ pub struct HitZone {
     pub action: UiAction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderKind {
+    DesktopVolume,
+    MicVolume,
+}
+
+impl SliderKind {
+    pub fn action(self, pct: u8) -> UiAction {
+        let clamped = pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
+        match self {
+            Self::DesktopVolume => UiAction::SetDesktopVolumePct(clamped),
+            Self::MicVolume => UiAction::SetMicVolumePct(clamped),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SliderZone {
+    pub rect: Rect,
+    pub track_x: f32,
+    pub track_w: f32,
+    pub kind: SliderKind,
+}
+
+impl SliderZone {
+    /// Maps a logical pointer X coordinate to a recording volume percentage (`0..=200`),
+    /// with a gentle snap to unity gain (`100%`) near the center tick mark.
+    pub fn value_at_x(&self, x: f32) -> u8 {
+        let t = ((x - self.track_x) / self.track_w.max(1.0)).clamp(0.0, 1.0);
+        let pct = (t * KarecConfig::MAX_AUDIO_VOLUME_PCT as f32).round() as u8;
+        if (98..=102).contains(&pct) {
+            100
+        } else {
+            pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FrameLayout {
     pub hits: Vec<HitZone>,
+    pub sliders: Vec<SliderZone>,
 }
 
 impl FrameLayout {
@@ -42,6 +81,19 @@ impl FrameLayout {
             }
         }
         None
+    }
+
+    pub fn hit_slider(&self, x: f32, y: f32) -> Option<SliderZone> {
+        for s in self.sliders.iter().rev() {
+            if s.rect.contains(x, y) {
+                return Some(*s);
+            }
+        }
+        None
+    }
+
+    pub fn slider(&self, kind: SliderKind) -> Option<SliderZone> {
+        self.sliders.iter().copied().find(|s| s.kind == kind)
     }
 }
 
@@ -1038,15 +1090,15 @@ fn draw_right_rail(
     let pad = 14.0;
     let rx = r.x + pad;
     let rw = (r.w - pad * 2.0).max(200.0);
-    let mut y = r.y + 12.0;
+    let mut y = r.y + 11.0;
 
     // ── SECTION 1: CAPTURE ──
     c.draw_text("CAPTURE", rx, y, 10.0, FontWeight::SemiBold, pal.muted);
-    y += 19.0;
+    y += 17.0;
 
     // GPU Adapter
     c.draw_text("GPU Adapter", rx, y, 11.0, FontWeight::Medium, pal.muted);
-    y += 16.0;
+    y += 15.0;
     let gpu_rect = Rect::new(rx, y, rw, 28.0);
     draw_cycle_selector(
         c,
@@ -1057,11 +1109,11 @@ fn draw_right_rail(
         pal,
         hover,
     );
-    y += 37.0;
+    y += 35.0;
 
     // Codec
     c.draw_text("Codec", rx, y, 11.0, FontWeight::Medium, pal.muted);
-    y += 16.0;
+    y += 15.0;
     let codecs: Vec<(&str, bool, Option<UiAction>)> = VideoCodec::ALL
         .iter()
         .map(|&codec| {
@@ -1073,7 +1125,7 @@ fn draw_right_rail(
         })
         .collect();
     draw_quiet_segmented(c, layout, Rect::new(rx, y, rw, 28.0), &codecs, pal, hover);
-    y += 37.0;
+    y += 35.0;
 
     // Resolution & FPS
     c.draw_text(
@@ -1084,7 +1136,7 @@ fn draw_right_rail(
         FontWeight::Medium,
         pal.muted,
     );
-    y += 16.0;
+    y += 15.0;
     let dual_gap = 6.0;
     let res_w = ((rw - dual_gap) * 0.67).round();
     let fps_w = rw - dual_gap - res_w;
@@ -1118,7 +1170,7 @@ fn draw_right_rail(
         pal,
         hover,
     );
-    y += 37.0;
+    y += 35.0;
 
     // Bitrate
     c.draw_text("Bitrate", rx, y, 11.0, FontWeight::Medium, pal.muted);
@@ -1131,7 +1183,7 @@ fn draw_right_rail(
         FontWeight::Regular,
         pal.faint,
     );
-    y += 16.0;
+    y += 15.0;
     let bitrates = [
         (
             "6",
@@ -1155,7 +1207,7 @@ fn draw_right_rail(
         ),
     ];
     draw_quiet_segmented(c, layout, Rect::new(rx, y, rw, 28.0), &bitrates, pal, hover);
-    y += 37.0;
+    y += 35.0;
 
     // Replay Window + Live Ring RAM Estimate
     c.draw_text("Replay Window", rx, y, 11.0, FontWeight::Medium, pal.muted);
@@ -1172,7 +1224,7 @@ fn draw_right_rail(
         FontWeight::Regular,
         pal.faint,
     );
-    y += 16.0;
+    y += 15.0;
     let windows: Vec<(&str, bool, Option<UiAction>)> = KarecConfig::REPLAY_CHOICES
         .iter()
         .map(|&s| {
@@ -1190,11 +1242,11 @@ fn draw_right_rail(
         })
         .collect();
     draw_quiet_segmented(c, layout, Rect::new(rx, y, rw, 28.0), &windows, pal, hover);
-    y += 40.0;
+    y += 37.0;
 
     // Section Divider
     c.fill_rect(Rect::new(r.x, y, r.w, 1.0), pal.line);
-    y += 12.0;
+    y += 11.0;
 
     // ── SECTION 2: AUDIO (Unified Channel Strips + Track Routing) ──
     c.draw_text("AUDIO", rx, y, 10.0, FontWeight::SemiBold, pal.muted);
@@ -1207,10 +1259,10 @@ fn draw_right_rail(
         FontWeight::Regular,
         pal.faint,
     );
-    y += 19.0;
+    y += 17.0;
 
-    // Unified Desktop Audio Channel
-    let ch_h = 54.0;
+    // Unified Desktop Audio Channel (Toggle + Recording Volume Slider + Device)
+    let ch_h = 77.0;
     draw_audio_channel(
         c,
         layout,
@@ -1223,6 +1275,8 @@ fn draw_right_rail(
             "OFF"
         },
         state.config.desktop_audio_enabled,
+        state.config.desktop_volume_pct,
+        SliderKind::DesktopVolume,
         &state.desktop_audio_device_label(),
         UiAction::ToggleDesktopAudio,
         UiAction::CycleDesktopAudioDevice,
@@ -1231,7 +1285,7 @@ fn draw_right_rail(
     );
     y += ch_h + 8.0;
 
-    // Unified Microphone Channel
+    // Unified Microphone Channel (Toggle + Recording Volume Slider + Device)
     draw_audio_channel(
         c,
         layout,
@@ -1244,6 +1298,8 @@ fn draw_right_rail(
             "MUTED"
         },
         state.config.mic_enabled,
+        state.config.mic_volume_pct,
+        SliderKind::MicVolume,
         &state.mic_device_label(),
         UiAction::ToggleMicAudio,
         UiAction::CycleMicDevice,
@@ -1409,6 +1465,8 @@ fn draw_audio_channel(
     title: &str,
     status_lbl: &str,
     enabled: bool,
+    volume_pct: u8,
+    slider_kind: SliderKind,
     device_label: &str,
     toggle_action: UiAction,
     cycle_action: UiAction,
@@ -1416,21 +1474,36 @@ fn draw_audio_channel(
     hover: Option<(f32, f32)>,
 ) {
     let radius = 9.0;
-    let top_h = 29.0;
+    let top_h = 27.0;
+    let vol_h = 25.0;
     let top_rect = Rect::new(rect.x, rect.y, rect.w, top_h);
-    let bot_rect = Rect::new(rect.x, rect.y + top_h, rect.w, rect.h - top_h);
+    let vol_rect = Rect::new(rect.x, rect.y + top_h, rect.w, vol_h);
+    let bot_rect = Rect::new(
+        rect.x,
+        rect.y + top_h + vol_h,
+        rect.w,
+        rect.h - top_h - vol_h,
+    );
 
     let top_hover = hover.is_some_and(|(hx, hy)| top_rect.contains(hx, hy));
+    let vol_hover = hover.is_some_and(|(hx, hy)| vol_rect.contains(hx, hy));
     let bot_hover = hover.is_some_and(|(hx, hy)| bot_rect.contains(hx, hy));
 
     c.fill_round_rect(rect, radius, pal.bg);
     if top_hover {
         c.fill_top_round_rect(top_rect, radius, pal.surface);
     }
+    if vol_hover {
+        c.fill_rect(vol_rect, pal.surface);
+    }
     if bot_hover {
         c.fill_bottom_round_rect(bot_rect, radius, pal.surface);
     }
     c.fill_rect(Rect::new(rect.x, rect.y + top_h, rect.w, 1.0), pal.line);
+    c.fill_rect(
+        Rect::new(rect.x, rect.y + top_h + vol_h, rect.w, 1.0),
+        pal.line,
+    );
 
     let fg_main = if enabled { pal.text } else { pal.muted };
     let icon_col = if enabled { pal.text } else { pal.faint };
@@ -1481,7 +1554,7 @@ fn draw_audio_channel(
     c.draw_text(
         title,
         top_rect.x + 26.0,
-        top_rect.y + 8.0,
+        top_rect.y + 7.0,
         11.5,
         FontWeight::SemiBold,
         fg_main,
@@ -1500,7 +1573,7 @@ fn draw_audio_channel(
     c.draw_text(
         status_lbl,
         sw_rect.x - lbl_w - 7.0,
-        top_rect.y + 9.5,
+        top_rect.y + 8.5,
         9.5,
         FontWeight::Medium,
         pal.muted,
@@ -1519,6 +1592,100 @@ fn draw_audio_channel(
         4.5,
         if enabled { pal.text } else { pal.muted },
     );
+
+    // Middle recording volume slider row (software gain 0..=200%, unity tick at 100%)
+    let clamped_pct = volume_pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
+    let boosted = clamped_pct > 100;
+    let vol_lbl_col = if vol_hover {
+        pal.text
+    } else if enabled {
+        pal.muted
+    } else {
+        pal.faint
+    };
+    c.draw_text(
+        "Vol",
+        vol_rect.x + 9.0,
+        vol_rect.y + 7.5,
+        9.5,
+        FontWeight::Medium,
+        vol_lbl_col,
+    );
+
+    let track_x = vol_rect.x + 34.0;
+    let track_w = (vol_rect.w - 84.0).max(60.0);
+    let track_cy = vol_rect.y + vol_rect.h * 0.5;
+    let track_h = 4.0;
+    let unity_x = track_x + track_w * 0.5;
+    let frac = clamped_pct as f32 / KarecConfig::MAX_AUDIO_VOLUME_PCT as f32;
+    let thumb_x = track_x + track_w * frac;
+
+    c.fill_round_rect(
+        Rect::new(track_x, track_cy - track_h * 0.5, track_w, track_h),
+        track_h * 0.5,
+        pal.surface_2,
+    );
+    // Subtle 100% unity-gain center notch
+    c.fill_rect(
+        Rect::new(unity_x - 0.5, track_cy - 4.5, 1.0, 9.0),
+        pal.line_strong,
+    );
+
+    let base_fill_w = (thumb_x - track_x).min(track_w * 0.5);
+    if base_fill_w > 0.5 {
+        c.fill_round_rect(
+            Rect::new(track_x, track_cy - track_h * 0.5, base_fill_w, track_h),
+            track_h * 0.5,
+            if enabled { pal.text } else { pal.faint },
+        );
+    }
+    if boosted {
+        let boost_w = (thumb_x - unity_x).max(0.0);
+        if boost_w > 0.5 {
+            c.fill_round_rect(
+                Rect::new(unity_x, track_cy - track_h * 0.5, boost_w, track_h),
+                track_h * 0.5,
+                if enabled { pal.amber } else { pal.faint },
+            );
+        }
+    }
+
+    let thumb_r = if vol_hover { 5.2 } else { 4.5 };
+    let thumb_ring = if vol_hover { pal.surface } else { pal.bg };
+    let thumb_col = if !enabled {
+        pal.muted
+    } else if boosted {
+        pal.amber
+    } else {
+        pal.text
+    };
+    c.fill_circle(thumb_x, track_cy, thumb_r + 1.5, thumb_ring);
+    c.fill_circle(thumb_x, track_cy, thumb_r, thumb_col);
+
+    let pct_str = format!("{clamped_pct}%");
+    let pct_w = c.measure_text(&pct_str, 10.0, FontWeight::Medium);
+    let pct_col = if !enabled {
+        pal.faint
+    } else if boosted {
+        pal.amber
+    } else {
+        pal.text
+    };
+    c.draw_text(
+        &pct_str,
+        vol_rect.x + vol_rect.w - pct_w - 9.0,
+        vol_rect.y + 7.2,
+        10.0,
+        FontWeight::Medium,
+        pct_col,
+    );
+
+    layout.sliders.push(SliderZone {
+        rect: vol_rect,
+        track_x,
+        track_w,
+        kind: slider_kind,
+    });
 
     // Bottom device selector row
     let dev_color = if bot_hover {
@@ -1570,6 +1737,7 @@ fn draw_shortcuts_modal(
     h: f32,
     hover: Option<(f32, f32)>,
 ) {
+    layout.sliders.clear();
     c.fill_rect(Rect::new(0.0, 0.0, w, h), pal.scrim);
     // Clicking scrim outside the modal closes shortcuts overlay
     layout.hits.push(HitZone {
@@ -1770,6 +1938,39 @@ mod tests {
         assert!(actions.contains(&&UiAction::OpenClipsFolder));
         assert!(actions.contains(&&UiAction::ToggleShortcuts));
         assert!(actions.contains(&&UiAction::ToggleTheme));
+
+        assert_eq!(layout.sliders.len(), 2);
+        for s in &layout.sliders {
+            assert!(s.rect.x >= 0.0 && s.rect.y >= 0.0);
+            assert!(s.rect.x + s.rect.w <= DEFAULT_WIDTH as f32 + 0.5);
+            assert!(s.rect.y + s.rect.h <= DEFAULT_HEIGHT as f32 + 0.5);
+            assert_eq!(s.value_at_x(s.track_x), 0);
+            assert_eq!(s.value_at_x(s.track_x + s.track_w * 0.5), 100);
+            assert_eq!(
+                s.value_at_x(s.track_x + s.track_w),
+                KarecConfig::MAX_AUDIO_VOLUME_PCT
+            );
+        }
+        assert!(layout.slider(SliderKind::DesktopVolume).is_some());
+        assert!(layout.slider(SliderKind::MicVolume).is_some());
+    }
+
+    #[test]
+    fn volume_slider_clamps_snaps_and_respects_shortcuts_modal() {
+        let mut state = sample_state(RecorderMode::Armed);
+        let mut pixmap = Pixmap::new(DEFAULT_WIDTH, DEFAULT_HEIGHT).expect("pixmap");
+        let layout = render_ui(&mut pixmap, &state, 1.0, None);
+        let s = layout
+            .slider(SliderKind::DesktopVolume)
+            .expect("desktop slider");
+        assert_eq!(s.value_at_x(s.track_x - 50.0), 0);
+        assert_eq!(s.value_at_x(s.track_x + s.track_w + 50.0), 200);
+        // Magnetic unity snap around 100%
+        assert_eq!(s.value_at_x(s.track_x + s.track_w * 0.505), 100);
+
+        state.show_shortcuts = true;
+        let modal_layout = render_ui(&mut pixmap, &state, 1.0, None);
+        assert!(modal_layout.sliders.is_empty());
     }
 
     #[test]

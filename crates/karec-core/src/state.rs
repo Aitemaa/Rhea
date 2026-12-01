@@ -135,6 +135,8 @@ pub enum UiAction {
     ToggleAudioMixMode,
     CycleDesktopAudioDevice,
     CycleMicDevice,
+    SetDesktopVolumePct(u8),
+    SetMicVolumePct(u8),
     OpenClipsFolder,
     OpenClip(usize),
     DeleteClip(usize),
@@ -282,6 +284,12 @@ impl AppState {
                 let devices = &self.probe.audio_inputs;
                 self.config.mic_device_id =
                     cycle_optional_device_id(&self.config.mic_device_id, devices);
+            }
+            UiAction::SetDesktopVolumePct(pct) => {
+                self.config.desktop_volume_pct = pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
+            }
+            UiAction::SetMicVolumePct(pct) => {
+                self.config.mic_volume_pct = pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
             }
             UiAction::ToggleShortcuts => {
                 self.show_shortcuts = !self.show_shortcuts;

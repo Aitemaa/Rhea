@@ -1,5 +1,6 @@
 //! Cross-GPU hardware probe & capture/encode engine for NVIDIA, AMD, and Intel Arc.
 
+pub mod audio_gain;
 pub mod engine;
 pub mod h264_ipcm;
 

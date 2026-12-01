@@ -11,7 +11,7 @@ use std::ptr;
 use karec_core::config::default_config_path;
 use karec_core::{AppState, KarecConfig, RecorderMode, ThemeMode, UiAction};
 use karec_encode::{CaptureEngine, probe_hardware};
-use karec_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, render_ui};
+use karec_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, SliderKind, render_ui};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -87,6 +87,7 @@ struct WaylandApp {
     dirty: bool,
     should_quit: bool,
     hover: Option<(f32, f32)>,
+    active_slider: Option<SliderKind>,
     ctrl_held: bool,
     shift_held: bool,
     shm: WlShm,
@@ -108,6 +109,36 @@ impl WaylandApp {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(path, self.state.config.to_toml());
+    }
+
+    fn apply_slider_volume(&mut self, kind: SliderKind, pct: u8, persist: bool) {
+        let clamped = pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
+        let changed = match kind {
+            SliderKind::DesktopVolume => self.state.config.desktop_volume_pct != clamped,
+            SliderKind::MicVolume => self.state.config.mic_volume_pct != clamped,
+        };
+        if changed {
+            self.state.apply_action(kind.action(clamped));
+            self.engine.set_audio_volumes(
+                self.state.config.desktop_volume_pct,
+                self.state.config.mic_volume_pct,
+            );
+            if persist {
+                self.save_config();
+            }
+            self.dirty = true;
+        } else if persist {
+            self.save_config();
+        }
+    }
+
+    fn step_slider_volume(&mut self, kind: SliderKind, delta: i16) {
+        let cur = match kind {
+            SliderKind::DesktopVolume => self.state.config.desktop_volume_pct as i16,
+            SliderKind::MicVolume => self.state.config.mic_volume_pct as i16,
+        };
+        let next = (cur + delta).clamp(0, KarecConfig::MAX_AUDIO_VOLUME_PCT as i16) as u8;
+        self.apply_slider_volume(kind, next, true);
     }
 
     fn handle_action(&mut self, action: UiAction) {
@@ -163,6 +194,12 @@ impl WaylandApp {
                         karec_encode::scan_recent_clips(&self.state.config.output_dir);
                     self.dirty = true;
                 }
+            }
+            UiAction::SetDesktopVolumePct(pct) => {
+                self.apply_slider_volume(SliderKind::DesktopVolume, pct, true);
+            }
+            UiAction::SetMicVolumePct(pct) => {
+                self.apply_slider_volume(SliderKind::MicVolume, pct, true);
             }
             UiAction::Quit => {
                 self.engine.shutdown();
@@ -361,7 +398,7 @@ pub fn run_linux_gui(
     let xdg_toplevel = xdg_surface.get_toplevel_with_cb(&mut conn, xdg_toplevel_cb);
     xdg_toplevel.set_app_id(&mut conn, c"karec".to_owned());
     xdg_toplevel.set_title(&mut conn, c"Karec".to_owned());
-    xdg_toplevel.set_min_size(&mut conn, 660, 520);
+    xdg_toplevel.set_min_size(&mut conn, 660, 560);
 
     // Request Server-Side Decorations so Niri (`prefer-no-csd`) tiles/floats Karec cleanly.
     if let Ok(deco_mgr) = conn.bind_singleton::<ZxdgDecorationManagerV1>(1..=1) {
@@ -419,6 +456,7 @@ pub fn run_linux_gui(
         dirty: true,
         should_quit: false,
         hover: None,
+        active_slider: None,
         ctrl_held: false,
         shift_held: false,
         shm,
@@ -586,20 +624,55 @@ fn pointer_cb(ctx: EventCtx<WaylandApp, WlPointer>) {
             let x = ev.surface_x.as_f32();
             let y = ev.surface_y.as_f32();
             ctx.state.hover = Some((x, y));
+            if let Some(kind) = ctx.state.active_slider
+                && let Some(slider) = ctx.state.layout.slider(kind)
+            {
+                let pct = slider.value_at_x(x);
+                ctx.state.apply_slider_volume(kind, pct, false);
+            }
             ctx.state.dirty = true;
         }
         wl_pointer::Event::Leave(_) => {
             ctx.state.hover = None;
+            if ctx.state.active_slider.take().is_some() {
+                ctx.state.save_config();
+            }
             ctx.state.dirty = true;
         }
         wl_pointer::Event::Button(ev) => {
-            // BTN_LEFT = 272, Pressed = 1
-            if ev.button == 272
+            // BTN_LEFT = 272, BTN_RIGHT = 273
+            if ev.button == 272 && ev.state == wl_pointer::ButtonState::Pressed {
+                if let Some((hx, hy)) = ctx.state.hover {
+                    if let Some(slider) = ctx.state.layout.hit_slider(hx, hy) {
+                        ctx.state.active_slider = Some(slider.kind);
+                        let pct = slider.value_at_x(hx);
+                        ctx.state.apply_slider_volume(slider.kind, pct, false);
+                    } else if let Some(action) = ctx.state.layout.hit_test(hx, hy) {
+                        ctx.state.handle_action(action);
+                    }
+                }
+            } else if ev.button == 272 && ev.state == wl_pointer::ButtonState::Released {
+                if ctx.state.active_slider.take().is_some() {
+                    ctx.state.save_config();
+                }
+            } else if ev.button == 273
                 && ev.state == wl_pointer::ButtonState::Pressed
                 && let Some((hx, hy)) = ctx.state.hover
-                && let Some(action) = ctx.state.layout.hit_test(hx, hy)
+                && let Some(slider) = ctx.state.layout.hit_slider(hx, hy)
             {
-                ctx.state.handle_action(action);
+                ctx.state.apply_slider_volume(slider.kind, 100, true);
+            }
+        }
+        wl_pointer::Event::Axis(ev) => {
+            if ev.axis == wl_pointer::Axis::VerticalScroll
+                && let Some((hx, hy)) = ctx.state.hover
+                && let Some(slider) = ctx.state.layout.hit_slider(hx, hy)
+            {
+                let delta = ev.value.as_f32();
+                if delta.abs() > 0.01 {
+                    let step = if delta < 0.0 { 5 } else { -5 };
+                    ctx.state.step_slider_volume(slider.kind, step);
+                }
             }
         }
         _ => {}
