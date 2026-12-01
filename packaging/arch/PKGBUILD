@@ -1,6 +1,6 @@
 # Maintainer: Ignatius Karel <https://github.com/Aitemaa/Karec>
 pkgname=karec
-pkgver=0.1.4
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Instant native pure-Rust replay & game clip recorder (NVIDIA, AMD, Intel Arc)"
 arch=('x86_64')
