@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "karec-app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "embed-manifest",
  "karec-core",
@@ -139,11 +139,11 @@ dependencies = [
 
 [[package]]
 name = "karec-core"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "karec-encode"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "karec-core",
  "karec-mux",
@@ -155,14 +155,14 @@ dependencies = [
 
 [[package]]
 name = "karec-mux"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "karec-core",
 ]
 
 [[package]]
 name = "karec-ui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ab_glyph",
  "karec-core",
