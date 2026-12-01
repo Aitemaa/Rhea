@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::config::{AudioMixMode, GpuPreference, KarecConfig, ResolutionPreset};
 use crate::gpu::{GpuVendor, ProbeReport, SelectedEncoder, VideoCodec};
+use crate::hotkey::{HotkeyBinding, HotkeyConfig, HotkeySlot};
 use crate::theme::ThemeMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +142,10 @@ pub enum UiAction {
     OpenClip(usize),
     DeleteClip(usize),
     ToggleShortcuts,
+    StartHotkeyCapture(HotkeySlot),
+    CancelHotkeyCapture,
+    SetHotkey(HotkeySlot, Option<HotkeyBinding>),
+    ResetHotkeys,
     ToggleTheme,
     Quit,
 }
@@ -155,6 +160,8 @@ pub struct AppState {
     pub stats: LiveStats,
     pub recent_clips: Vec<RecentClip>,
     pub show_shortcuts: bool,
+    pub recording_hotkey: Option<HotkeySlot>,
+    pub hotkey_error: Option<String>,
     pub diagnostic_error: Option<String>,
 }
 
@@ -172,6 +179,8 @@ impl AppState {
             selected_encoder: None,
             recent_clips: Vec::new(),
             show_shortcuts: false,
+            recording_hotkey: None,
+            hotkey_error: None,
             diagnostic_error: None,
         };
         state.refresh_selected_encoder();
@@ -293,6 +302,32 @@ impl AppState {
             }
             UiAction::ToggleShortcuts => {
                 self.show_shortcuts = !self.show_shortcuts;
+                if !self.show_shortcuts {
+                    self.recording_hotkey = None;
+                    self.hotkey_error = None;
+                }
+            }
+            UiAction::StartHotkeyCapture(slot) => {
+                self.hotkey_error = None;
+                if self.recording_hotkey == Some(slot) {
+                    self.recording_hotkey = None;
+                } else {
+                    self.recording_hotkey = Some(slot);
+                }
+            }
+            UiAction::CancelHotkeyCapture => {
+                self.recording_hotkey = None;
+                self.hotkey_error = None;
+            }
+            UiAction::SetHotkey(slot, binding) => {
+                self.config.hotkeys.set(slot, binding);
+                self.recording_hotkey = None;
+                self.hotkey_error = None;
+            }
+            UiAction::ResetHotkeys => {
+                self.config.hotkeys = HotkeyConfig::default();
+                self.recording_hotkey = None;
+                self.hotkey_error = None;
             }
             UiAction::ToggleTheme => {
                 self.theme = match self.theme {

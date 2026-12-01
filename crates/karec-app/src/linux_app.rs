@@ -9,7 +9,10 @@ use std::process::{Command, Stdio};
 use std::ptr;
 
 use karec_core::config::default_config_path;
-use karec_core::{AppState, KarecConfig, RecorderMode, ThemeMode, UiAction};
+use karec_core::{
+    AppState, HotkeyBinding, HotkeyKey, HotkeyModifiers, HotkeySlot, KarecConfig, RecorderMode,
+    ThemeMode, UiAction,
+};
 use karec_encode::{CaptureEngine, probe_hardware};
 use karec_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, SliderKind, render_ui};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -90,6 +93,8 @@ struct WaylandApp {
     active_slider: Option<SliderKind>,
     ctrl_held: bool,
     shift_held: bool,
+    alt_held: bool,
+    super_held: bool,
     shm: WlShm,
     surface: WlSurface,
     viewport: Option<WpViewport>,
@@ -200,6 +205,26 @@ impl WaylandApp {
             }
             UiAction::SetMicVolumePct(pct) => {
                 self.apply_slider_volume(SliderKind::MicVolume, pct, true);
+            }
+            UiAction::StartHotkeyCapture(slot) => {
+                self.state.apply_action(UiAction::StartHotkeyCapture(slot));
+                self.dirty = true;
+            }
+            UiAction::CancelHotkeyCapture => {
+                if self.state.recording_hotkey.is_some() || self.state.hotkey_error.is_some() {
+                    self.state.apply_action(UiAction::CancelHotkeyCapture);
+                    self.dirty = true;
+                }
+            }
+            UiAction::SetHotkey(slot, binding) => {
+                self.state.apply_action(UiAction::SetHotkey(slot, binding));
+                self.save_config();
+                self.dirty = true;
+            }
+            UiAction::ResetHotkeys => {
+                self.state.apply_action(UiAction::ResetHotkeys);
+                self.save_config();
+                self.dirty = true;
             }
             UiAction::Quit => {
                 self.engine.shutdown();
@@ -459,6 +484,8 @@ pub fn run_linux_gui(
         active_slider: None,
         ctrl_held: false,
         shift_held: false,
+        alt_held: false,
+        super_held: false,
         shm,
         surface,
         viewport,
@@ -679,13 +706,70 @@ fn pointer_cb(ctx: EventCtx<WaylandApp, WlPointer>) {
     }
 }
 
+fn is_modifier_evdev(code: u32) -> bool {
+    matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
+}
+
 fn keyboard_cb(ctx: EventCtx<WaylandApp, WlKeyboard>) {
     match ctx.event {
+        wl_keyboard::Event::Leave(_) => {
+            ctx.state.shift_held = false;
+            ctx.state.ctrl_held = false;
+            ctx.state.alt_held = false;
+            ctx.state.super_held = false;
+            if ctx.state.state.recording_hotkey.is_some() {
+                ctx.state.handle_action(UiAction::CancelHotkeyCapture);
+            }
+        }
         wl_keyboard::Event::Modifiers(m) => {
             ctx.state.shift_held = (m.mods_depressed & 0x01) != 0;
             ctx.state.ctrl_held = (m.mods_depressed & 0x04) != 0;
+            ctx.state.alt_held = (m.mods_depressed & 0x08) != 0;
+            ctx.state.super_held = (m.mods_depressed & 0x40) != 0;
         }
         wl_keyboard::Event::Key(ev) if ev.state == wl_keyboard::KeyState::Pressed => {
+            let mods = HotkeyModifiers {
+                ctrl: ctx.state.ctrl_held,
+                alt: ctx.state.alt_held,
+                shift: ctx.state.shift_held,
+                win: ctx.state.super_held,
+            };
+
+            if let Some(slot) = ctx.state.state.recording_hotkey {
+                if ev.key == 1 {
+                    ctx.state.handle_action(UiAction::CancelHotkeyCapture);
+                } else if (ev.key == 14 || ev.key == 111) && mods.is_empty() {
+                    ctx.state.handle_action(UiAction::SetHotkey(slot, None));
+                } else if !is_modifier_evdev(ev.key)
+                    && let Some(key) = HotkeyKey::from_linux_evdev(ev.key)
+                {
+                    let binding = HotkeyBinding::new(mods, key);
+                    if binding.is_valid_global() {
+                        ctx.state
+                            .handle_action(UiAction::SetHotkey(slot, Some(binding)));
+                    } else {
+                        ctx.state.state.hotkey_error =
+                            Some("Add Ctrl, Alt, or Win for typing keys".into());
+                        ctx.state.dirty = true;
+                    }
+                }
+                return;
+            }
+
+            // Match configured custom hotkeys inside the Wayland window as well.
+            if let Some(key) = HotkeyKey::from_linux_evdev(ev.key)
+                && let Some(slot) = ctx.state.state.config.hotkeys.matching_slot(key, mods)
+            {
+                let act = match slot {
+                    HotkeySlot::ToggleArm => UiAction::ToggleArm,
+                    HotkeySlot::SaveReplay => UiAction::SaveReplay,
+                    HotkeySlot::ToggleRecord => UiAction::ToggleRecord,
+                    HotkeySlot::ToggleMic => UiAction::ToggleMicAudio,
+                };
+                ctx.state.handle_action(act);
+                return;
+            }
+
             // Linux evdev keycodes (Wayland key = evdev code)
             let action = match ev.key {
                 1 => {
