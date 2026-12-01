@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::PathBuf;
 
 use karec_core::config::default_config_path;
 use karec_core::{AppState, KarecConfig, Palette, RecorderMode, ThemeMode, UiAction};
@@ -22,6 +22,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Pipes::{
@@ -100,6 +103,11 @@ struct WinState {
     dib_bgra: Vec<u8>,
     hover: Option<(f32, f32)>,
     dpi: u32,
+}
+
+enum DeferredWinAction {
+    OpenPath(PathBuf),
+    DestroyWindow(HWND),
 }
 
 thread_local! {
@@ -194,7 +202,7 @@ impl WinState {
         }
     }
 
-    fn handle_action(&mut self, action: UiAction) {
+    fn handle_action(&mut self, action: UiAction) -> Option<DeferredWinAction> {
         match action {
             UiAction::ToggleArm => {
                 let next = if self.state.mode == RecorderMode::Armed {
@@ -234,12 +242,13 @@ impl WinState {
                 self.invalidate();
             }
             UiAction::OpenClipsFolder => {
-                let _ = std::fs::create_dir_all(&self.state.config.output_dir);
-                open_path_win(&self.state.config.output_dir);
+                let dir = self.state.config.output_dir.clone();
+                let _ = std::fs::create_dir_all(&dir);
+                return Some(DeferredWinAction::OpenPath(dir));
             }
             UiAction::OpenClip(idx) => {
                 if let Some(clip) = self.state.recent_clips.get(idx) {
-                    open_path_win(&clip.path);
+                    return Some(DeferredWinAction::OpenPath(clip.path.clone()));
                 }
             }
             UiAction::DeleteClip(idx) => {
@@ -252,10 +261,7 @@ impl WinState {
             }
             UiAction::Quit => {
                 self.engine.shutdown();
-                // SAFETY: destroying our own top-level window.
-                unsafe {
-                    let _ = DestroyWindow(self.hwnd);
-                }
+                return Some(DeferredWinAction::DestroyWindow(self.hwnd));
             }
             other => {
                 let theme_changed = matches!(other, UiAction::ToggleTheme);
@@ -268,6 +274,7 @@ impl WinState {
                 self.invalidate();
             }
         }
+        None
     }
 
     fn paint(&mut self) {
@@ -345,18 +352,40 @@ impl WinState {
     }
 }
 
-fn open_path_win(path: &Path) {
-    let wide = to_wide_z(path.as_os_str());
-    // SAFETY: launching OS default handler for file or directory.
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOW,
-        );
+fn open_path_win(path: PathBuf) {
+    // Run `ShellExecuteW` on a dedicated STA COM worker thread so opening a clip or folder
+    // never blocks the UI thread or pumps re-entrant messages into `wnd_proc`.
+    std::thread::spawn(move || {
+        let wide = to_wide_z(path.as_os_str());
+        // SAFETY: STA COM is initialized for this worker thread (as required for shell
+        // extensions and modern media players) and balanced with `CoUninitialize`.
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOW,
+            );
+            if com_hr.is_ok() {
+                CoUninitialize();
+            }
+        }
+    });
+}
+
+fn run_deferred(deferred: Option<DeferredWinAction>) {
+    match deferred {
+        Some(DeferredWinAction::OpenPath(path)) => open_path_win(path),
+        Some(DeferredWinAction::DestroyWindow(hwnd)) => {
+            // SAFETY: destroying our own top-level window after releasing `WIN_APP`.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        None => {}
     }
 }
 
@@ -501,11 +530,10 @@ pub fn run_win_gui(
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MIC);
     }
 
-    WIN_APP.with(|cell| {
-        if let Some(mut s) = cell.borrow_mut().take() {
-            s.engine.shutdown();
-        }
-    });
+    let app = WIN_APP.with(|cell| cell.borrow_mut().take());
+    if let Some(mut s) = app {
+        s.engine.shutdown();
+    }
     Ok(())
 }
 
@@ -580,16 +608,28 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_PAINT => {
-            WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+            let painted = WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.paint();
+                    true
+                } else {
+                    false
                 }
             });
-            LRESULT(0)
+            if painted {
+                LRESULT(0)
+            } else {
+                // SAFETY: validate update region if re-entered while `WIN_APP` is borrowed.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_SIZE => {
             WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.invalidate();
                 }
             });
@@ -598,7 +638,9 @@ unsafe extern "system" fn wnd_proc(
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.dpi = new_dpi.max(96);
                     app.invalidate();
                 }
@@ -607,7 +649,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGCHANGE => {
             WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.state.theme = detect_os_theme();
                     app.sync_dwm_theme();
                     app.invalidate();
@@ -619,7 +663,9 @@ unsafe extern "system" fn wnd_proc(
             let px = (lparam.0 & 0xFFFF) as i16 as f32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     let s = app.scale();
                     app.hover = Some((px / s, py / s));
                     app.invalidate();
@@ -630,14 +676,18 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let px = (lparam.0 & 0xFFFF) as i16 as f32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+            let deferred = WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     let s = app.scale();
                     if let Some(action) = app.layout.hit_test(px / s, py / s) {
-                        app.handle_action(action);
+                        return app.handle_action(action);
                     }
                 }
+                None
             });
+            run_deferred(deferred);
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -645,8 +695,10 @@ unsafe extern "system" fn wnd_proc(
             // SAFETY: querying modifier key state synchronously in key event.
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-            WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+            let deferred = WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     let action = match vk {
                         x if x == VK_ESCAPE.0 => {
                             if app.state.show_shortcuts {
@@ -666,44 +718,56 @@ unsafe extern "system" fn wnd_proc(
                         _ => None,
                     };
                     if let Some(act) = action {
-                        app.handle_action(act);
+                        return app.handle_action(act);
                     }
                 }
+                None
             });
+            run_deferred(deferred);
             LRESULT(0)
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
-            WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    match id {
+            let deferred = WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
+                    return match id {
                         HOTKEY_ARM => app.handle_action(UiAction::ToggleArm),
                         HOTKEY_RECORD => app.handle_action(UiAction::ToggleRecord),
                         HOTKEY_SAVE => app.handle_action(UiAction::SaveReplay),
                         HOTKEY_MIC => app.handle_action(UiAction::ToggleMicAudio),
-                        _ => {}
-                    }
+                        _ => None,
+                    };
                 }
+                None
             });
+            run_deferred(deferred);
             LRESULT(0)
         }
         WM_IPC_CMD => {
-            WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    match wparam.0 {
+            let deferred = WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
+                    return match wparam.0 {
                         IPC_CMD_SAVE => app.handle_action(UiAction::SaveReplay),
                         IPC_CMD_RECORD => app.handle_action(UiAction::ToggleRecord),
                         IPC_CMD_ARM => app.handle_action(UiAction::ToggleArm),
                         IPC_CMD_QUIT => app.handle_action(UiAction::Quit),
-                        _ => {}
-                    }
+                        _ => None,
+                    };
                 }
+                None
             });
+            run_deferred(deferred);
             LRESULT(0)
         }
         WM_TIMER => {
             WIN_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.sync_from_engine();
                     app.invalidate();
                 }

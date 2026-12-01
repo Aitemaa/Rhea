@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr;
 
 use karec_core::config::default_config_path;
@@ -318,7 +318,17 @@ fn alloc_shm_slot(
 }
 
 fn open_path_linux(path: &Path) {
-    let _ = Command::new("xdg-open").arg(path).spawn();
+    let path = path.to_path_buf();
+    // Launch and reap `xdg-open` on a detached thread with null stdio so opening a clip
+    // or folder never blocks the Wayland loop or leaves zombie child processes.
+    std::thread::spawn(move || {
+        let _ = Command::new("xdg-open")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
 }
 
 pub fn run_linux_gui(
@@ -448,8 +458,12 @@ pub fn run_linux_gui(
         let _ = poll(&mut fds, timeout.as_ref());
 
         if fds[0].revents().contains(PollFlags::IN) {
-            if conn.recv_events(IoMode::NonBlocking).is_err() {
-                break;
+            match conn.recv_events(IoMode::NonBlocking) {
+                Ok(()) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
             conn.dispatch_events(&mut app);
         }
