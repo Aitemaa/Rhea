@@ -5,7 +5,7 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use karec_core::{
-    AppState, AudioMixMode, Color, KarecConfig, Palette, RADIUS_PANEL, RecorderMode,
+    AppState, AudioMixMode, Color, HotkeySlot, KarecConfig, Palette, RADIUS_PANEL, RecorderMode,
     ResolutionPreset, SHORTCUTS, ThemeMode, UiAction, VideoCodec, format_bytes, format_clock_mmss,
     format_duration_sec,
 };
@@ -133,9 +133,17 @@ pub fn render_ui(
     // Right Inspector Rail: Quiet Capture Settings + Unified Audio Channels
     draw_right_rail(&mut canvas, &mut layout, state, pal, rail_rect, hover);
 
-    // 3. Optional Shortcuts Modal (`?`)
+    // 3. Optional Shortcuts & Hotkeys Modal (`?`)
     if state.show_shortcuts {
-        draw_shortcuts_modal(&mut canvas, &mut layout, pal, logical_w, logical_h, hover);
+        draw_shortcuts_modal(
+            &mut canvas,
+            &mut layout,
+            state,
+            pal,
+            logical_w,
+            logical_h,
+            hover,
+        );
     }
 
     layout
@@ -690,43 +698,60 @@ fn draw_transport(
         }
 
         let label = "Save Clip";
-        let keycap = "Alt+F10";
         let icon_w = 13.0;
         let lbl_w = c.measure_text(label, 12.0, FontWeight::SemiBold);
-        let key_tw = c.measure_text(keycap, 9.0, FontWeight::Medium);
-        let key_w = key_tw + 10.0;
-        let total_w = icon_w + 6.0 + lbl_w + 7.0 + key_w;
-        let sx = save_rect.x + (save_rect.w - total_w) * 0.5;
         let cy = save_rect.y + save_rect.h * 0.5;
 
-        draw_rewind_icon(c, sx + 6.0, cy, fg);
-        c.draw_text(
-            label,
-            sx + icon_w + 6.0,
-            save_rect.y + (save_rect.h - 13.5) * 0.5,
-            12.0,
-            FontWeight::SemiBold,
-            fg,
-        );
+        if let Some(binding) = state.config.hotkeys.save_replay {
+            let raw_cap = binding.format_label();
+            let max_cap_text = (save_rect.w - icon_w - lbl_w - 38.0).max(24.0);
+            let keycap = c.fit_text_ellipsis(&raw_cap, max_cap_text, 9.0, FontWeight::Medium);
+            let key_tw = c.measure_text(&keycap, 9.0, FontWeight::Medium);
+            let key_w = key_tw + 10.0;
+            let total_w = icon_w + 6.0 + lbl_w + 7.0 + key_w;
+            let sx = save_rect.x + (save_rect.w - total_w) * 0.5;
 
-        let cap_rect = Rect::new(sx + icon_w + 6.0 + lbl_w + 7.0, cy - 8.5, key_w, 17.0);
-        let cap_bg = if enabled {
-            Color::rgba(128, 128, 128, 56)
-        } else {
-            pal.panel
-        };
-        c.fill_round_rect(cap_rect, 4.0, cap_bg);
-        c.draw_text_centered(
-            keycap,
-            cap_rect,
-            9.0,
-            FontWeight::Medium,
-            if enabled {
-                fg.with_alpha(205)
+            draw_rewind_icon(c, sx + 6.0, cy, fg);
+            c.draw_text(
+                label,
+                sx + icon_w + 6.0,
+                save_rect.y + (save_rect.h - 13.5) * 0.5,
+                12.0,
+                FontWeight::SemiBold,
+                fg,
+            );
+
+            let cap_rect = Rect::new(sx + icon_w + 6.0 + lbl_w + 7.0, cy - 8.5, key_w, 17.0);
+            let cap_bg = if enabled {
+                Color::rgba(128, 128, 128, 56)
             } else {
-                pal.faint
-            },
-        );
+                pal.panel
+            };
+            c.fill_round_rect(cap_rect, 4.0, cap_bg);
+            c.draw_text_centered(
+                &keycap,
+                cap_rect,
+                9.0,
+                FontWeight::Medium,
+                if enabled {
+                    fg.with_alpha(205)
+                } else {
+                    pal.faint
+                },
+            );
+        } else {
+            let total_w = icon_w + 6.0 + lbl_w;
+            let sx = save_rect.x + (save_rect.w - total_w) * 0.5;
+            draw_rewind_icon(c, sx + 6.0, cy, fg);
+            c.draw_text(
+                label,
+                sx + icon_w + 6.0,
+                save_rect.y + (save_rect.h - 13.5) * 0.5,
+                12.0,
+                FontWeight::SemiBold,
+                fg,
+            );
+        }
 
         if enabled {
             layout.hits.push(HitZone {
@@ -937,13 +962,11 @@ fn draw_clips_section(
         let empty = Rect::new(r.x, list_y + 10.0, r.w, 64.0);
         c.fill_round_rect(empty, RADIUS_BTN, pal.panel);
         c.stroke_round_rect(empty, RADIUS_BTN, 1.0, pal.line);
-        c.draw_text_centered(
-            "No clips saved yet — press Alt+F10 while replay is running",
-            empty,
-            11.5,
-            FontWeight::Regular,
-            pal.muted,
-        );
+        let empty_msg = match state.config.hotkeys.save_replay {
+            Some(b) => format!("No clips saved yet — press {b} while replay is running"),
+            None => "No clips saved yet — click Save Clip while replay is running".into(),
+        };
+        c.draw_text_centered(&empty_msg, empty, 11.5, FontWeight::Regular, pal.muted);
         return;
     }
 
@@ -1732,6 +1755,7 @@ fn draw_audio_channel(
 fn draw_shortcuts_modal(
     c: &mut Canvas<'_>,
     layout: &mut FrameLayout,
+    state: &AppState,
     pal: &Palette,
     w: f32,
     h: f32,
@@ -1745,8 +1769,8 @@ fn draw_shortcuts_modal(
         action: UiAction::ToggleShortcuts,
     });
 
-    let mw = (w - 64.0).min(452.0);
-    let mh = 358.0;
+    let mw = (w - 48.0).min(492.0);
+    let mh = 426.0;
     let card = Rect::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh);
 
     c.fill_round_rect(
@@ -1757,6 +1781,12 @@ fn draw_shortcuts_modal(
     c.fill_round_rect(card, RADIUS_PANEL, pal.panel);
     c.stroke_round_rect(card, RADIUS_PANEL, 1.0, pal.line_strong);
 
+    // Clicking empty space inside the modal cancels active capture without closing the modal
+    layout.hits.push(HitZone {
+        rect: card,
+        action: UiAction::CancelHotkeyCapture,
+    });
+
     // Signature #E8262D left accent bar on modal heading
     c.fill_round_rect(
         Rect::new(card.x + 20.0, card.y + 20.0, 3.0, 18.0),
@@ -1764,7 +1794,7 @@ fn draw_shortcuts_modal(
         pal.red,
     );
     c.draw_text(
-        "Keyboard Shortcuts",
+        "Shortcuts & Hotkeys",
         card.x + 32.0,
         card.y + 20.5,
         15.0,
@@ -1783,8 +1813,113 @@ fn draw_shortcuts_modal(
         hover,
     );
 
-    let mut ry = card.y + 58.0;
-    for s in SHORTCUTS {
+    // Column labels
+    let hdr_y = card.y + 52.0;
+    c.draw_text(
+        "IN-APP",
+        card.x + 20.0,
+        hdr_y,
+        9.5,
+        FontWeight::SemiBold,
+        pal.faint,
+    );
+    c.draw_text(
+        "ACTION",
+        card.x + 92.0,
+        hdr_y,
+        9.5,
+        FontWeight::SemiBold,
+        pal.faint,
+    );
+    let gh_lbl = "GLOBAL HOTKEY";
+    let gh_w = c.measure_text(gh_lbl, 9.5, FontWeight::SemiBold);
+    c.draw_text(
+        gh_lbl,
+        card.x + card.w - 20.0 - gh_w,
+        hdr_y,
+        9.5,
+        FontWeight::SemiBold,
+        pal.faint,
+    );
+
+    // 1. Rebindable global hotkey rows
+    let mut ry = card.y + 72.0;
+    for slot in HotkeySlot::ALL {
+        let local_key = slot.local_key_label();
+        let cap_w = (c.measure_text(local_key, 11.0, FontWeight::SemiBold) + 18.0).max(58.0);
+        let cap = Rect::new(card.x + 20.0, ry, cap_w, 25.0);
+        c.fill_round_rect(cap, RADIUS_SM, pal.surface);
+        c.stroke_round_rect(cap, RADIUS_SM, 1.0, pal.line_strong);
+        c.draw_text_centered(local_key, cap, 11.0, FontWeight::SemiBold, pal.text);
+
+        let is_recording = state.recording_hotkey == Some(slot);
+        let binding = state.config.hotkeys.get(slot);
+        let btn_label = if is_recording {
+            "Press keys…".to_string()
+        } else {
+            state.config.hotkeys.label(slot)
+        };
+        let btn_w =
+            (c.measure_text(&btn_label, 10.5, FontWeight::SemiBold) + 20.0).clamp(88.0, 140.0);
+        let btn_rect = Rect::new(card.x + card.w - 20.0 - btn_w, ry, btn_w, 25.0);
+        let btn_hover = hover.is_some_and(|(hx, hy)| btn_rect.contains(hx, hy));
+
+        let (btn_bg, btn_border, btn_fg) = if is_recording {
+            (pal.red.with_alpha(30), pal.red, pal.red_text)
+        } else if binding.is_none() {
+            (
+                if btn_hover { pal.surface } else { pal.bg },
+                if btn_hover { pal.line_strong } else { pal.line },
+                if btn_hover { pal.muted } else { pal.faint },
+            )
+        } else {
+            (
+                if btn_hover {
+                    pal.surface_2
+                } else {
+                    pal.surface
+                },
+                if btn_hover { pal.text } else { pal.line_strong },
+                pal.text,
+            )
+        };
+        c.fill_round_rect(btn_rect, RADIUS_SM, btn_bg);
+        c.stroke_round_rect(
+            btn_rect,
+            RADIUS_SM,
+            if is_recording { 1.5 } else { 1.0 },
+            btn_border,
+        );
+        let fit_btn = c.fit_text_ellipsis(&btn_label, btn_w - 14.0, 10.5, FontWeight::SemiBold);
+        c.draw_text_centered(&fit_btn, btn_rect, 10.5, FontWeight::SemiBold, btn_fg);
+        layout.hits.push(HitZone {
+            rect: btn_rect,
+            action: UiAction::StartHotkeyCapture(slot),
+        });
+
+        let desc_x = card.x + 92.0;
+        let desc_max = (btn_rect.x - desc_x - 10.0).max(60.0);
+        let desc_fit = c.fit_text_ellipsis(slot.description(), desc_max, 11.5, FontWeight::Regular);
+        c.draw_text(
+            &desc_fit,
+            desc_x,
+            ry + 6.0,
+            11.5,
+            FontWeight::Regular,
+            pal.text,
+        );
+        ry += 35.0;
+    }
+
+    // Divider between rebindable global hotkeys and fixed app shortcuts
+    c.fill_rect(
+        Rect::new(card.x + 20.0, ry + 1.0, card.w - 40.0, 1.0),
+        pal.line,
+    );
+    ry += 12.0;
+
+    // 2. Fixed in-app shortcuts (`O`, `?`, `Esc`, `Ctrl+Q`)
+    for s in SHORTCUTS.iter().skip(4) {
         let cap_w = (c.measure_text(s.key, 11.0, FontWeight::SemiBold) + 18.0).max(58.0);
         let cap = Rect::new(card.x + 20.0, ry, cap_w, 25.0);
         c.fill_round_rect(cap, RADIUS_SM, pal.surface);
@@ -1812,8 +1947,75 @@ fn draw_shortcuts_modal(
             FontWeight::Medium,
             pal.muted,
         );
-        ry += 35.0;
+        ry += 34.0;
     }
+
+    // Footer: contextual status/hint + Reset defaults button
+    let footer_y = card.y + card.h - 46.0;
+    c.fill_rect(
+        Rect::new(card.x + 20.0, footer_y, card.w - 40.0, 1.0),
+        pal.line,
+    );
+
+    let reset_w = 96.0;
+    let reset_rect = Rect::new(
+        card.x + card.w - 20.0 - reset_w,
+        footer_y + 10.5,
+        reset_w,
+        25.0,
+    );
+    let reset_hover = hover.is_some_and(|(hx, hy)| reset_rect.contains(hx, hy));
+    c.fill_round_rect(
+        reset_rect,
+        RADIUS_SM,
+        if reset_hover {
+            pal.surface_2
+        } else {
+            pal.surface
+        },
+    );
+    c.stroke_round_rect(
+        reset_rect,
+        RADIUS_SM,
+        1.0,
+        if reset_hover {
+            pal.line_strong
+        } else {
+            pal.line
+        },
+    );
+    c.draw_text_centered(
+        "Reset defaults",
+        reset_rect,
+        10.0,
+        FontWeight::Medium,
+        if reset_hover { pal.text } else { pal.muted },
+    );
+    layout.hits.push(HitZone {
+        rect: reset_rect,
+        action: UiAction::ResetHotkeys,
+    });
+
+    let hint_max_w = (reset_rect.x - (card.x + 20.0) - 10.0).max(80.0);
+    let (hint_text, hint_col) = if let Some(err) = &state.hotkey_error {
+        (err.as_str(), pal.red_text)
+    } else if state.recording_hotkey.is_some() {
+        (
+            "Press combo · Backspace to clear · Esc to cancel",
+            pal.muted,
+        )
+    } else {
+        ("Click any global hotkey pill to rebind", pal.faint)
+    };
+    let hint_fit = c.fit_text_ellipsis(hint_text, hint_max_w, 10.5, FontWeight::Regular);
+    c.draw_text(
+        &hint_fit,
+        card.x + 20.0,
+        footer_y + 17.5,
+        10.5,
+        FontWeight::Regular,
+        hint_col,
+    );
 }
 
 /// Renders the Karec UI offscreen at 2× HiDPI and writes a crisp PNG file.
@@ -2035,5 +2237,72 @@ mod tests {
             .filter(|h| h.action == UiAction::ToggleAudioMixMode)
             .collect();
         assert_eq!(mix_hits.len(), 1);
+    }
+
+    #[test]
+    fn shortcuts_modal_exposes_hotkey_capture_reset_and_stays_in_bounds() {
+        let mut state = sample_state(RecorderMode::Armed);
+        state.show_shortcuts = true;
+        let mut pixmap = Pixmap::new(DEFAULT_WIDTH, DEFAULT_HEIGHT).expect("pixmap");
+        let layout = render_ui(&mut pixmap, &state, 1.0, None);
+
+        for h in &layout.hits {
+            assert!(h.rect.x >= 0.0 && h.rect.y >= 0.0, "negative hit: {:?}", h);
+            assert!(
+                h.rect.x + h.rect.w <= DEFAULT_WIDTH as f32 + 0.5,
+                "hit rect overflows width: {:?}",
+                h
+            );
+            assert!(
+                h.rect.y + h.rect.h <= DEFAULT_HEIGHT as f32 + 0.5,
+                "hit rect overflows height: {:?}",
+                h
+            );
+        }
+
+        for slot in HotkeySlot::ALL {
+            let hit = layout
+                .hits
+                .iter()
+                .find(|h| h.action == UiAction::StartHotkeyCapture(slot))
+                .expect("hotkey slot pill hit zone");
+            let cx = hit.rect.x + hit.rect.w * 0.5;
+            let cy = hit.rect.y + hit.rect.h * 0.5;
+            assert_eq!(
+                layout.hit_test(cx, cy),
+                Some(UiAction::StartHotkeyCapture(slot))
+            );
+        }
+
+        let reset = layout
+            .hits
+            .iter()
+            .find(|h| h.action == UiAction::ResetHotkeys)
+            .expect("reset defaults hit zone");
+        assert_eq!(
+            layout.hit_test(
+                reset.rect.x + reset.rect.w * 0.5,
+                reset.rect.y + reset.rect.h * 0.5
+            ),
+            Some(UiAction::ResetHotkeys)
+        );
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|h| h.action == UiAction::CancelHotkeyCapture)
+        );
+        assert_eq!(layout.hit_test(8.0, 8.0), Some(UiAction::ToggleShortcuts));
+
+        // Capture mode renders cleanly as well
+        state.recording_hotkey = Some(HotkeySlot::SaveReplay);
+        state.hotkey_error = Some("Alt+F10 already in use".to_string());
+        let cap_layout = render_ui(&mut pixmap, &state, 1.0, None);
+        assert!(
+            cap_layout
+                .hits
+                .iter()
+                .any(|h| h.action == UiAction::StartHotkeyCapture(HotkeySlot::SaveReplay))
+        );
     }
 }

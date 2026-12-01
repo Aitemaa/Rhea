@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::hotkey::{HotkeyBinding, HotkeyConfig, HotkeySlot};
+
 use crate::gpu::VideoCodec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +136,7 @@ pub struct KarecConfig {
     pub audio_mix_mode: AudioMixMode,
     pub save_chime: bool,
     pub start_armed: bool,
+    pub hotkeys: HotkeyConfig,
     pub output_dir: PathBuf,
 }
 
@@ -157,6 +160,7 @@ impl Default for KarecConfig {
             audio_mix_mode: AudioMixMode::SingleMixed,
             save_chime: true,
             start_armed: false,
+            hotkeys: HotkeyConfig::default(),
             output_dir: default_output_dir(),
         }
     }
@@ -227,6 +231,22 @@ impl KarecConfig {
         ));
         out.push_str(&format!("save_chime = {}\n", self.save_chime));
         out.push_str(&format!("start_armed = {}\n", self.start_armed));
+        out.push_str(&format!(
+            "hotkey_toggle_arm = \"{}\"\n",
+            self.hotkeys.toml_value(HotkeySlot::ToggleArm)
+        ));
+        out.push_str(&format!(
+            "hotkey_save_replay = \"{}\"\n",
+            self.hotkeys.toml_value(HotkeySlot::SaveReplay)
+        ));
+        out.push_str(&format!(
+            "hotkey_toggle_record = \"{}\"\n",
+            self.hotkeys.toml_value(HotkeySlot::ToggleRecord)
+        ));
+        out.push_str(&format!(
+            "hotkey_toggle_mic = \"{}\"\n",
+            self.hotkeys.toml_value(HotkeySlot::ToggleMic)
+        ));
         out.push_str(&format!(
             "output_dir = \"{}\"\n",
             escape_str(&self.output_dir.to_string_lossy())
@@ -332,6 +352,38 @@ impl KarecConfig {
                         cfg.start_armed = b;
                     }
                 }
+                "hotkey_toggle_arm" => {
+                    let s = unquote(val);
+                    if s.eq_ignore_ascii_case("none") || s.is_empty() {
+                        cfg.hotkeys.set(HotkeySlot::ToggleArm, None);
+                    } else if let Some(b) = HotkeyBinding::parse(&s) {
+                        cfg.hotkeys.set(HotkeySlot::ToggleArm, Some(b));
+                    }
+                }
+                "hotkey_save_replay" => {
+                    let s = unquote(val);
+                    if s.eq_ignore_ascii_case("none") || s.is_empty() {
+                        cfg.hotkeys.set(HotkeySlot::SaveReplay, None);
+                    } else if let Some(b) = HotkeyBinding::parse(&s) {
+                        cfg.hotkeys.set(HotkeySlot::SaveReplay, Some(b));
+                    }
+                }
+                "hotkey_toggle_record" => {
+                    let s = unquote(val);
+                    if s.eq_ignore_ascii_case("none") || s.is_empty() {
+                        cfg.hotkeys.set(HotkeySlot::ToggleRecord, None);
+                    } else if let Some(b) = HotkeyBinding::parse(&s) {
+                        cfg.hotkeys.set(HotkeySlot::ToggleRecord, Some(b));
+                    }
+                }
+                "hotkey_toggle_mic" => {
+                    let s = unquote(val);
+                    if s.eq_ignore_ascii_case("none") || s.is_empty() {
+                        cfg.hotkeys.set(HotkeySlot::ToggleMic, None);
+                    } else if let Some(b) = HotkeyBinding::parse(&s) {
+                        cfg.hotkeys.set(HotkeySlot::ToggleMic, Some(b));
+                    }
+                }
                 "output_dir" => {
                     let s = unquote(val);
                     if !s.is_empty() {
@@ -430,6 +482,12 @@ mod tests {
             audio_mix_mode: AudioMixMode::DualTrack,
             save_chime: false,
             start_armed: true,
+            hotkeys: HotkeyConfig {
+                toggle_arm: HotkeyBinding::parse("Ctrl+Shift+R"),
+                save_replay: HotkeyBinding::parse("F10"),
+                toggle_record: HotkeyBinding::parse("Alt+F7"),
+                toggle_mic: None,
+            },
             output_dir: PathBuf::from("/tmp/Karec Clips"),
         };
         let toml = cfg.to_toml();
