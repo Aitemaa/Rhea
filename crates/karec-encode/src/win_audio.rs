@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::audio_gain::{AudioGainState, ramp_gain, soft_limit_f32_to_i16};
 use karec_core::{AudioDeviceInfo, AudioDeviceKind, AudioMixMode, EncodedPacket, TrackKind};
 use karec_mux::{AudioCodec, AudioTrackConfig};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -144,10 +145,9 @@ fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
 pub struct AudioSessionConfig {
     pub desktop_enabled: bool,
     pub desktop_device_id: Option<String>,
-    pub desktop_volume_pct: u8,
     pub mic_enabled: bool,
     pub mic_device_id: Option<String>,
-    pub mic_volume_pct: u8,
+    pub gains: Arc<AudioGainState>,
     pub mix_mode: AudioMixMode,
 }
 
@@ -874,10 +874,6 @@ fn extract_sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn f32_to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
-}
-
 fn audio_worker_thread(
     cfg: AudioSessionConfig,
     session_start: Instant,
@@ -1023,8 +1019,8 @@ fn audio_worker_thread(
     };
     let _ = init_tx.send(Ok((track_cfg, active_tracks, warning)));
 
-    let desktop_gain = cfg.desktop_volume_pct.min(100) as f32 / 100.0;
-    let mic_gain = cfg.mic_volume_pct.min(100) as f32 / 100.0;
+    let mut prev_desktop_gain = cfg.gains.desktop_gain();
+    let mut prev_mic_gain = cfg.gains.mic_gain();
     let mut encoded_frames: u64 = 0;
 
     let mut desk_buf = [(0.0f32, 0.0f32); AAC_FRAME_SAMPLES];
@@ -1061,14 +1057,20 @@ fn audio_worker_thread(
                 mic_buf.fill((0.0, 0.0));
             }
 
+            let target_desktop_gain = cfg.gains.desktop_gain();
+            let target_mic_gain = cfg.gains.mic_gain();
+
             encoded_batch.clear();
             match cfg.mix_mode {
                 AudioMixMode::SingleMixed => {
                     for i in 0..AAC_FRAME_SAMPLES {
-                        let l = desk_buf[i].0 * desktop_gain + mic_buf[i].0 * mic_gain;
-                        let r = desk_buf[i].1 * desktop_gain + mic_buf[i].1 * mic_gain;
-                        pcm_a[i * 2] = f32_to_i16(l);
-                        pcm_a[i * 2 + 1] = f32_to_i16(r);
+                        let dg =
+                            ramp_gain(prev_desktop_gain, target_desktop_gain, i, AAC_FRAME_SAMPLES);
+                        let mg = ramp_gain(prev_mic_gain, target_mic_gain, i, AAC_FRAME_SAMPLES);
+                        let l = desk_buf[i].0 * dg + mic_buf[i].0 * mg;
+                        let r = desk_buf[i].1 * dg + mic_buf[i].1 * mg;
+                        pcm_a[i * 2] = soft_limit_f32_to_i16(l);
+                        pcm_a[i * 2 + 1] = soft_limit_f32_to_i16(r);
                     }
                     let track = if desktop_stream.is_some() {
                         TrackKind::AudioDesktop
@@ -1080,8 +1082,14 @@ fn audio_worker_thread(
                 AudioMixMode::DualTrack => {
                     if desktop_stream.is_some() {
                         for i in 0..AAC_FRAME_SAMPLES {
-                            pcm_a[i * 2] = f32_to_i16(desk_buf[i].0 * desktop_gain);
-                            pcm_a[i * 2 + 1] = f32_to_i16(desk_buf[i].1 * desktop_gain);
+                            let dg = ramp_gain(
+                                prev_desktop_gain,
+                                target_desktop_gain,
+                                i,
+                                AAC_FRAME_SAMPLES,
+                            );
+                            pcm_a[i * 2] = soft_limit_f32_to_i16(desk_buf[i].0 * dg);
+                            pcm_a[i * 2 + 1] = soft_limit_f32_to_i16(desk_buf[i].1 * dg);
                         }
                         primary_enc.encode_frame(
                             &pcm_a,
@@ -1092,8 +1100,10 @@ fn audio_worker_thread(
                     }
                     if mic_stream.is_some() {
                         for i in 0..AAC_FRAME_SAMPLES {
-                            pcm_b[i * 2] = f32_to_i16(mic_buf[i].0 * mic_gain);
-                            pcm_b[i * 2 + 1] = f32_to_i16(mic_buf[i].1 * mic_gain);
+                            let mg =
+                                ramp_gain(prev_mic_gain, target_mic_gain, i, AAC_FRAME_SAMPLES);
+                            pcm_b[i * 2] = soft_limit_f32_to_i16(mic_buf[i].0 * mg);
+                            pcm_b[i * 2 + 1] = soft_limit_f32_to_i16(mic_buf[i].1 * mg);
                         }
                         if let Some(sec) = secondary_enc.as_mut() {
                             sec.encode_frame(
@@ -1113,6 +1123,8 @@ fn audio_worker_thread(
                     }
                 }
             }
+            prev_desktop_gain = target_desktop_gain;
+            prev_mic_gain = target_mic_gain;
 
             for pkt in encoded_batch.drain(..) {
                 if pkt_tx.send(pkt).is_err() {

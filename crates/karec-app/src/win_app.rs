@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use karec_core::config::default_config_path;
 use karec_core::{AppState, KarecConfig, Palette, RecorderMode, ThemeMode, UiAction};
 use karec_encode::{CaptureEngine, probe_hardware};
-use karec_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, render_ui};
+use karec_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, SliderKind, render_ui};
 use tiny_skia::Pixmap;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -33,16 +33,17 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE,
-    VK_F8, VK_F9, VK_F10, VK_SHIFT, VK_SPACE,
+    GetKeyState, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
+    UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F8, VK_F9, VK_F10, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SW_MINIMIZE, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    RegisterClassW, SW_MINIMIZE, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -102,12 +103,15 @@ struct WinState {
     pixmap: Option<Pixmap>,
     dib_bgra: Vec<u8>,
     hover: Option<(f32, f32)>,
+    active_slider: Option<SliderKind>,
     dpi: u32,
 }
 
 enum DeferredWinAction {
     OpenPath(PathBuf),
     DestroyWindow(HWND),
+    SetCapture(HWND),
+    ReleaseCapture,
 }
 
 thread_local! {
@@ -202,6 +206,36 @@ impl WinState {
         }
     }
 
+    fn apply_slider_volume(&mut self, kind: SliderKind, pct: u8, persist: bool) {
+        let clamped = pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
+        let changed = match kind {
+            SliderKind::DesktopVolume => self.state.config.desktop_volume_pct != clamped,
+            SliderKind::MicVolume => self.state.config.mic_volume_pct != clamped,
+        };
+        if changed {
+            self.state.apply_action(kind.action(clamped));
+            self.engine.set_audio_volumes(
+                self.state.config.desktop_volume_pct,
+                self.state.config.mic_volume_pct,
+            );
+            if persist {
+                self.save_config();
+            }
+            self.invalidate();
+        } else if persist {
+            self.save_config();
+        }
+    }
+
+    fn step_slider_volume(&mut self, kind: SliderKind, delta: i16) {
+        let cur = match kind {
+            SliderKind::DesktopVolume => self.state.config.desktop_volume_pct as i16,
+            SliderKind::MicVolume => self.state.config.mic_volume_pct as i16,
+        };
+        let next = (cur + delta).clamp(0, KarecConfig::MAX_AUDIO_VOLUME_PCT as i16) as u8;
+        self.apply_slider_volume(kind, next, true);
+    }
+
     fn handle_action(&mut self, action: UiAction) -> Option<DeferredWinAction> {
         match action {
             UiAction::ToggleArm => {
@@ -258,6 +292,12 @@ impl WinState {
                         karec_encode::scan_recent_clips(&self.state.config.output_dir);
                     self.invalidate();
                 }
+            }
+            UiAction::SetDesktopVolumePct(pct) => {
+                self.apply_slider_volume(SliderKind::DesktopVolume, pct, true);
+            }
+            UiAction::SetMicVolumePct(pct) => {
+                self.apply_slider_volume(SliderKind::MicVolume, pct, true);
             }
             UiAction::Quit => {
                 self.engine.shutdown();
@@ -385,6 +425,18 @@ fn run_deferred(deferred: Option<DeferredWinAction>) {
                 let _ = DestroyWindow(hwnd);
             }
         }
+        Some(DeferredWinAction::SetCapture(hwnd)) => {
+            // SAFETY: capturing mouse during slider drag after releasing `WIN_APP`.
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+        }
+        Some(DeferredWinAction::ReleaseCapture) => {
+            // SAFETY: releasing mouse capture after slider drag ends.
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         None => {}
     }
 }
@@ -488,6 +540,7 @@ pub fn run_win_gui(
         pixmap: None,
         dib_bgra: Vec::new(),
         hover: None,
+        active_slider: None,
         dpi,
     };
     win_state.sync_dwm_theme();
@@ -667,7 +720,15 @@ unsafe extern "system" fn wnd_proc(
                     && let Some(app) = guard.as_mut()
                 {
                     let s = app.scale();
-                    app.hover = Some((px / s, py / s));
+                    let lx = px / s;
+                    let ly = py / s;
+                    app.hover = Some((lx, ly));
+                    if let Some(kind) = app.active_slider
+                        && let Some(slider) = app.layout.slider(kind)
+                    {
+                        let pct = slider.value_at_x(lx);
+                        app.apply_slider_volume(kind, pct, false);
+                    }
                     app.invalidate();
                 }
             });
@@ -681,13 +742,79 @@ unsafe extern "system" fn wnd_proc(
                     && let Some(app) = guard.as_mut()
                 {
                     let s = app.scale();
-                    if let Some(action) = app.layout.hit_test(px / s, py / s) {
+                    let lx = px / s;
+                    let ly = py / s;
+                    if let Some(slider) = app.layout.hit_slider(lx, ly) {
+                        app.active_slider = Some(slider.kind);
+                        let pct = slider.value_at_x(lx);
+                        app.apply_slider_volume(slider.kind, pct, false);
+                        return Some(DeferredWinAction::SetCapture(app.hwnd));
+                    }
+                    if let Some(action) = app.layout.hit_test(lx, ly) {
                         return app.handle_action(action);
                     }
                 }
                 None
             });
             run_deferred(deferred);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let deferred = WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                    && app.active_slider.take().is_some()
+                {
+                    app.save_config();
+                    app.invalidate();
+                    return Some(DeferredWinAction::ReleaseCapture);
+                }
+                None
+            });
+            run_deferred(deferred);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                    && app.active_slider.take().is_some()
+                {
+                    app.save_config();
+                    app.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            WIN_APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
+                    let s = app.scale();
+                    if let Some(slider) = app.layout.hit_slider(px / s, py / s) {
+                        app.apply_slider_volume(slider.kind, 100, true);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16) as i16;
+            if delta != 0 {
+                WIN_APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut()
+                        && let Some((hx, hy)) = app.hover
+                        && let Some(slider) = app.layout.hit_slider(hx, hy)
+                    {
+                        let step = if delta > 0 { 5 } else { -5 };
+                        app.step_slider_volume(slider.kind, step);
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_KEYDOWN => {

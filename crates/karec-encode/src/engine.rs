@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::audio_gain::AudioGainState;
 use karec_core::{GopRingBuffer, KarecConfig, LiveStats, ProbeReport, RecentClip, RecorderMode};
 use karec_mux::{AudioTrackConfig, FragmentedMp4Writer, VideoTrackConfig, mux_faststart_mp4};
 
@@ -27,6 +28,7 @@ struct SharedEngine {
 
 pub struct CaptureEngine {
     shared: Arc<Mutex<SharedEngine>>,
+    audio_gains: Arc<AudioGainState>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -50,6 +52,10 @@ impl CaptureEngine {
 
         let recent_clips = scan_recent_clips(&config.output_dir);
         let ring = GopRingBuffer::new(config.ring_budget_bytes(), config.replay_seconds);
+        let audio_gains = Arc::new(AudioGainState::new(
+            config.desktop_volume_pct,
+            config.mic_volume_pct,
+        ));
 
         let shared = Arc::new(Mutex::new(SharedEngine {
             mode: RecorderMode::Idle,
@@ -66,12 +72,27 @@ impl CaptureEngine {
 
         Self {
             shared,
+            audio_gains,
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
     }
 
+    /// Live-updates software recording volume gains without restarting capture or clearing
+    /// the replay buffer.
+    pub fn set_audio_volumes(&self, desktop_volume_pct: u8, mic_volume_pct: u8) {
+        let desktop = desktop_volume_pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
+        let mic = mic_volume_pct.min(KarecConfig::MAX_AUDIO_VOLUME_PCT);
+        self.audio_gains.set(desktop, mic);
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.config.desktop_volume_pct = desktop;
+            guard.config.mic_volume_pct = mic;
+        }
+    }
+
     pub fn update_config(&mut self, config: KarecConfig) {
+        self.audio_gains
+            .set(config.desktop_volume_pct, config.mic_volume_pct);
         let mut restart_mode: Option<RecorderMode> = None;
         if let Ok(mut guard) = self.shared.lock() {
             let pipeline_changed = guard.config.codec != config.codec
@@ -81,10 +102,8 @@ impl CaptureEngine {
                 || guard.config.gpu_preference != config.gpu_preference
                 || guard.config.desktop_audio_enabled != config.desktop_audio_enabled
                 || guard.config.desktop_audio_device_id != config.desktop_audio_device_id
-                || guard.config.desktop_volume_pct != config.desktop_volume_pct
                 || guard.config.mic_enabled != config.mic_enabled
                 || guard.config.mic_device_id != config.mic_device_id
-                || guard.config.mic_volume_pct != config.mic_volume_pct
                 || guard.config.audio_mix_mode != config.audio_mix_mode;
             let budget = config.ring_budget_bytes();
             let secs = config.replay_seconds;
@@ -205,8 +224,11 @@ impl CaptureEngine {
         }
         self.stop_flag.store(false, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
+        let audio_gains = Arc::clone(&self.audio_gains);
         let stop = Arc::clone(&self.stop_flag);
-        self.worker = Some(thread::spawn(move || capture_worker_loop(shared, stop)));
+        self.worker = Some(thread::spawn(move || {
+            capture_worker_loop(shared, audio_gains, stop)
+        }));
     }
 
     fn stop_worker(&mut self) {
@@ -223,7 +245,11 @@ impl Drop for CaptureEngine {
     }
 }
 
-fn capture_worker_loop(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>) {
+fn capture_worker_loop(
+    shared: Arc<Mutex<SharedEngine>>,
+    audio_gains: Arc<AudioGainState>,
+    stop: Arc<AtomicBool>,
+) {
     let config = {
         let Ok(g) = shared.lock() else { return };
         g.config.clone()
@@ -231,11 +257,12 @@ fn capture_worker_loop(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>) 
 
     #[cfg(windows)]
     {
-        run_windows_worker(shared, stop, config);
+        run_windows_worker(shared, audio_gains, stop, config);
     }
 
     #[cfg(target_os = "linux")]
     {
+        let _ = audio_gains;
         run_linux_worker(shared, stop, config);
     }
 }
@@ -243,6 +270,7 @@ fn capture_worker_loop(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>) 
 #[cfg(windows)]
 fn run_windows_worker(
     shared: Arc<Mutex<SharedEngine>>,
+    audio_gains: Arc<AudioGainState>,
     stop: Arc<AtomicBool>,
     config: KarecConfig,
 ) {
@@ -268,10 +296,9 @@ fn run_windows_worker(
     let audio_req = crate::win_audio::AudioSessionConfig {
         desktop_enabled: config.desktop_audio_enabled,
         desktop_device_id: config.desktop_audio_device_id.clone(),
-        desktop_volume_pct: config.desktop_volume_pct,
         mic_enabled: config.mic_enabled,
         mic_device_id: config.mic_device_id.clone(),
-        mic_volume_pct: config.mic_volume_pct,
+        gains: audio_gains,
         mix_mode: config.audio_mix_mode,
     };
 
