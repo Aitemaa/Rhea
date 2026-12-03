@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 license = "MIT"
-repository = "https://github.com/Aitemaa/Karec"
+repository = "https://github.com/Aitemaa/Rhea"
 
 [workspace.dependencies]
 rhea-core = { path = "crates/rhea-core" }

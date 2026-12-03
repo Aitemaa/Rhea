@@ -215,7 +215,7 @@ rhea --screenshot out.png [--light]      # deterministic offscreen PNG render of
 ## 10. Phased Milestones & Verification Plan
 
 ### M0 — Scaffold, Probe Spike & Competitive Baseline
-- Create private repo `Aitemaa/Karec` and local checkout `/home/karel/code/personal/Karec`.
+- Create private repo `Aitemaa/Rhea` and local checkout `/home/karel/code/personal/Rhea`.
 - Commit `docs/PRD.md`, workspace skeleton (`rhea-core`, `rhea-mux`, `rhea-encode`, `rhea-ui`, `rhea-app`), brand SVGs/ICO, and `.github/workflows/ci.yml` with pure-Rust `cargo tree` gate, `ldd` check, and 6 MiB release size cap.
 - Implement `rhea probe --json` on both Windows (DXGI + Media Foundation Hardware MFT enumeration) and Linux (Vulkan Video + VA-API device probe) and verify detection across NVIDIA, AMD, and Intel Arc hardware/drivers.
 - Finalize M0 audio-encode decision for Linux (pure-Rust AAC-LC vs runtime `dlopen` `libopus.so.0` in MP4) and record local incumbent baseline numbers.
