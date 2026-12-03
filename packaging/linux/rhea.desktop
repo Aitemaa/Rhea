@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rhea Reel
+GenericName=Replay & Clip Recorder
+Comment=Instant native pure-Rust replay & game clip recorder (NVIDIA, AMD, Intel Arc)
+Exec=rhea
+Icon=rhea
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupNotify=false
+StartupWMClass=rhea

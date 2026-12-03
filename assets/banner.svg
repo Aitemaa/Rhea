@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320"
-     role="img" aria-label="Karec: Instant native replay &amp; game clip recorder">
+     role="img" aria-label="Rhea Reel: Instant native replay &amp; game clip recorder">
   <defs>
     <filter id="grain" x="-5%" y="-5%" width="110%" height="110%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.65" numOctaves="3" seed="4" result="noise"/>
@@ -17,50 +17,66 @@
   <!-- Outer card -->
   <rect width="1280" height="320" rx="24" fill="#141414"/>
 
-  <!-- Icon tile (165x165 visible tile, horizontally balanced with KAREC wordmark) -->
-  <rect x="243.0" y="77.5" width="165" height="165" rx="37.125" fill="#222222"/>
-  <g transform="translate(237.5 72) scale(0.171875)" stroke="#4a4a4a" stroke-width="38"
+  <!-- Icon tile (165x165 visible tile, horizontally balanced with RHEA REEL lockup) -->
+  <rect x="321.5" y="77.5" width="165" height="165" rx="37.125" fill="#222222"/>
+  <g transform="translate(316.0 72) scale(0.171875)" stroke="#4a4a4a" stroke-width="38"
      stroke-linecap="round" stroke-linejoin="round" fill="none">
     <path d="M 658.8 148.5 A 392 392 0 1 1 365.2 148.5"/>
     <polyline points="715.9,124.3 658.8,148.5 683.0,205.6"/>
   </g>
 
-  <!-- White strokes with shared ka-suite subtle grain -->
+  <!-- White strokes with shared suite subtle grain -->
   <g filter="url(#grain)">
-    <g transform="translate(237.5 72) scale(0.171875)" stroke="#ffffff" stroke-width="72" stroke-linecap="round">
-      <line x1="327.4" y1="268.0" x2="327.4" y2="756.0"/>
-      <line x1="497.2" y1="445.4" x2="688.6" y2="268.0"/>
-      <line x1="497.2" y1="578.6" x2="688.6" y2="756.0"/>
-    </g>
-
-    <!-- Uppercase geometric KAREC wordmark -->
-    <g transform="translate(479.0 104) scale(1.12)" stroke="#ffffff" stroke-width="10"
+    <g transform="translate(316.0 72) scale(0.171875)" stroke="#ffffff" stroke-width="72"
        stroke-linecap="round" stroke-linejoin="round" fill="none">
-      <!-- K -->
-      <line x1="0.0" y1="0.0" x2="0.0" y2="100.0"/>
-      <line x1="24.1" y1="41.3" x2="74.0" y2="0.0"/>
-      <line x1="24.1" y1="58.7" x2="74.0" y2="100.0"/>
-      <!-- A -->
-      <polyline points="110,100 149,0 188,100"/>
-      <!-- R -->
-      <line x1="224" y1="0" x2="224" y2="100"/>
-      <path d="M 224 0 H 264 A 27 27 0 0 1 264 54 H 224"/>
-      <line x1="258" y1="54" x2="293" y2="100"/>
+      <line x1="354" y1="274" x2="354" y2="750"/>
+      <path d="M 354 274 H 544 A 122 122 0 0 1 544 518 H 354"/>
+      <line x1="523" y1="614" x2="669" y2="750"/>
+    </g>
+
+    <!-- Uppercase geometric RHEA wordmark (height 100, stroke-width 10) -->
+    <g transform="translate(553.5 84)" stroke="#ffffff" stroke-width="10"
+       stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <!-- R (split leg matching icon) -->
+      <line x1="0" y1="0" x2="0" y2="100"/>
+      <path d="M 0 0 H 44 A 26 26 0 0 1 44 52 H 0"/>
+      <line x1="40" y1="71" x2="72" y2="100"/>
+      <!-- H -->
+      <line x1="112" y1="0" x2="112" y2="100"/>
+      <line x1="182" y1="0" x2="182" y2="100"/>
+      <line x1="112" y1="50" x2="182" y2="50"/>
       <!-- E -->
-      <polyline points="392,0 328,0 328,100 392,100"/>
-      <line x1="328" y1="50" x2="380" y2="50"/>
-      <!-- C -->
-      <path d="M 498 16 C 488 4 474 0 462 0 C 440 0 428 20 428 50 C 428 80 440 100 462 100 C 474 100 488 96 498 84"/>
+      <polyline points="286,0 222,0 222,100 286,100"/>
+      <line x1="222" y1="50" x2="274" y2="50"/>
+      <!-- A -->
+      <polyline points="322,100 361,0 400,100"/>
     </g>
   </g>
 
-  <!-- Crisp un-grained red REC focal mark in both icon and wordmark K -->
-  <g transform="translate(237.5 72) scale(0.171875)">
-    <circle cx="425.4" cy="512.0" r="42" fill="none" stroke="#e8262d" stroke-width="11"/>
-    <circle cx="425.4" cy="512.0" r="18" fill="#e8262d"/>
+  <!-- Lighter tracked editorial subtitle: REEL -->
+  <g transform="translate(553.5 218)" stroke="#8f8e89" stroke-width="3.2"
+     stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <!-- R -->
+    <line x1="0" y1="0" x2="0" y2="22"/>
+    <path d="M 0 0 H 10 A 6 6 0 0 1 10 12 H 0"/>
+    <line x1="9" y1="12" x2="16" y2="22"/>
+    <!-- E -->
+    <polyline points="59,0 44,0 44,22 59,22"/>
+    <line x1="44" y1="11" x2="56" y2="11"/>
+    <!-- E -->
+    <polyline points="102,0 87,0 87,22 102,22"/>
+    <line x1="87" y1="11" x2="99" y2="11"/>
+    <!-- L -->
+    <polyline points="130,0 130,22 144,22"/>
   </g>
-  <g transform="translate(479.0 104) scale(1.12)">
-    <circle cx="13.6" cy="50.0" r="6.4" fill="none" stroke="#e8262d" stroke-width="1.9"/>
-    <circle cx="13.6" cy="50.0" r="2.7" fill="#e8262d"/>
+
+  <!-- Crisp un-grained red REC focal mark in both icon and wordmark R -->
+  <g transform="translate(316.0 72) scale(0.171875)">
+    <circle cx="500" cy="396" r="42" fill="none" stroke="#e8262d" stroke-width="11"/>
+    <circle cx="500" cy="396" r="18" fill="#e8262d"/>
+  </g>
+  <g transform="translate(553.5 84)">
+    <circle cx="33" cy="26" r="7.2" fill="none" stroke="#e8262d" stroke-width="2.0"/>
+    <circle cx="33" cy="26" r="3.0" fill="#e8262d"/>
   </g>
 </svg>

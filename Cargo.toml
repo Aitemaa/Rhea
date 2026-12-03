@@ -11,10 +11,10 @@ license = "MIT"
 repository = "https://github.com/Aitemaa/Karec"
 
 [workspace.dependencies]
-karec-core = { path = "crates/karec-core" }
-karec-mux = { path = "crates/karec-mux" }
-karec-encode = { path = "crates/karec-encode" }
-karec-ui = { path = "crates/karec-ui" }
+rhea-core = { path = "crates/rhea-core" }
+rhea-mux = { path = "crates/rhea-mux" }
+rhea-encode = { path = "crates/rhea-encode" }
+rhea-ui = { path = "crates/rhea-ui" }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 ab_glyph = "0.2"
 png = "0.18"

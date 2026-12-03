@@ -30,27 +30,27 @@ jobs:
           bad=$(echo "$tree" | grep -E '^(cc|cmake|pkg-config|wayland-sys|webview2|wry|tauri|winit|wgpu|ffmpeg-next|gstreamer) ' || true)
           if [ -n "$bad" ]; then echo "::error::Forbidden dependencies: $bad"; exit 1; fi
           echo "OK: $(echo "$tree" | sort -u | wc -l) crates, all pure Rust"
-      - run: cargo build --release -p karec-app
+      - run: cargo build --release -p rhea-app
       - name: Binary size gate
         shell: bash
         run: |
-          size=$(stat -c %s target/release/karec.exe)
-          echo "karec.exe: $size bytes ($(awk "BEGIN{printf \"%.2f\", $size/1048576}") MiB)" | tee -a "$GITHUB_STEP_SUMMARY"
+          size=$(stat -c %s target/release/rhea.exe)
+          echo "rhea.exe: $size bytes ($(awk "BEGIN{printf \"%.2f\", $size/1048576}") MiB)" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$size" -gt "$SIZE_HARD_CAP" ]; then echo "::error::exceeds 6 MiB hard cap"; exit 1; fi
           if [ "$size" -gt "$SIZE_WARN" ]; then echo "::warning::above 3.5 MiB target"; fi
       - name: CLI, probe & screenshot smoke test
         shell: bash
         run: |
-          ./target/release/karec.exe --version
-          ./target/release/karec.exe probe --json
-          ./target/release/karec.exe --bench-startup
-          ./target/release/karec.exe --screenshot target/smoke-dark.png
+          ./target/release/rhea.exe --version
+          ./target/release/rhea.exe probe --json
+          ./target/release/rhea.exe --bench-startup
+          ./target/release/rhea.exe --screenshot target/smoke-dark.png
           test -s target/smoke-dark.png
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: karec-windows-x64
-          path: target/release/karec.exe
+          name: rhea-windows-x64
+          path: target/release/rhea.exe
           if-no-files-found: ignore
 
   linux:
@@ -70,33 +70,33 @@ jobs:
           bad=$(echo "$tree" | grep -E '^(cc|cmake|pkg-config|wayland-sys|webview2|wry|tauri|winit|wgpu|ffmpeg-next|gstreamer) ' || true)
           if [ -n "$bad" ]; then echo "::error::Forbidden dependencies: $bad"; exit 1; fi
           echo "OK: $(echo "$tree" | sort -u | wc -l) crates, all pure Rust"
-      - run: cargo build --release -p karec-app
+      - run: cargo build --release -p rhea-app
       - name: Binary size & dynamic library gate
         run: |
-          size=$(stat -c %s target/release/karec)
-          echo "karec (linux): $size bytes ($(awk "BEGIN{printf \"%.2f\", $size/1048576}") MiB)" | tee -a "$GITHUB_STEP_SUMMARY"
+          size=$(stat -c %s target/release/rhea)
+          echo "rhea (linux): $size bytes ($(awk "BEGIN{printf \"%.2f\", $size/1048576}") MiB)" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$size" -gt "$SIZE_HARD_CAP" ]; then echo "::error::exceeds 6 MiB hard cap"; exit 1; fi
           if [ "$size" -gt "$SIZE_WARN" ]; then echo "::warning::above 3.5 MiB target"; fi
-          libs=$(ldd target/release/karec)
+          libs=$(ldd target/release/rhea)
           echo "$libs"
           if echo "$libs" | grep -Ei 'libwayland|libX11|libgtk|libQt|libfontconfig|libavcodec'; then
             echo "::error::Unexpected GUI or codec shared library dependency"; exit 1
           fi
       - name: CLI, probe & screenshot smoke test
         run: |
-          ./target/release/karec --version
-          ./target/release/karec probe --json
-          ./target/release/karec --bench-startup
-          ./target/release/karec --screenshot target/smoke-dark.png
-          ./target/release/karec --screenshot target/smoke-light.png --light --shortcuts
+          ./target/release/rhea --version
+          ./target/release/rhea probe --json
+          ./target/release/rhea --bench-startup
+          ./target/release/rhea --screenshot target/smoke-dark.png
+          ./target/release/rhea --screenshot target/smoke-light.png --light --shortcuts
           test -s target/smoke-dark.png
           test -s target/smoke-light.png
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: karec-linux-x64
+          name: rhea-linux-x64
           path: |
-            target/release/karec
-            packaging/linux/karec.desktop
+            target/release/rhea
+            packaging/linux/rhea.desktop
             packaging/linux/install.sh
           if-no-files-found: ignore
