@@ -1,8 +1,8 @@
 # Maintainer: Ignatius Karel <https://github.com/Aitemaa/Karec>
-pkgname=karec
+pkgname=rhea
 pkgver=0.2.0
 pkgrel=1
-pkgdesc="Instant native pure-Rust replay & game clip recorder (NVIDIA, AMD, Intel Arc)"
+pkgdesc="Rhea Reel — instant native pure-Rust replay & game clip recorder (NVIDIA, AMD, Intel Arc)"
 arch=('x86_64')
 url="https://github.com/Aitemaa/Karec"
 license=('MIT')
@@ -16,14 +16,14 @@ source=()
 
 build() {
     cd "$startdir/../.."
-    cargo build --release -p karec-app --locked
+    cargo build --release -p rhea-app --locked
 }
 
 package() {
     cd "$startdir/../.."
-    install -Dm755 "target/release/karec" "$pkgdir/usr/bin/karec"
-    install -Dm644 "packaging/linux/karec.desktop" "$pkgdir/usr/share/applications/karec.desktop"
-    install -Dm644 "assets/icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/karec.svg"
-    install -Dm644 "packaging/niri/karec.kdl" "$pkgdir/usr/share/doc/karec/niri-karec.kdl"
+    install -Dm755 "target/release/rhea" "$pkgdir/usr/bin/rhea"
+    install -Dm644 "packaging/linux/rhea.desktop" "$pkgdir/usr/share/applications/rhea.desktop"
+    install -Dm644 "assets/icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/rhea.svg"
+    install -Dm644 "packaging/niri/rhea.kdl" "$pkgdir/usr/share/doc/rhea/niri-rhea.kdl"
     install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

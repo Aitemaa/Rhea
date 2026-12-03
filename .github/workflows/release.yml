@@ -25,13 +25,13 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p karec-app --locked
+      - run: cargo build --release -p rhea-app --locked
       - name: Package portable zip
         shell: pwsh
         run: |
-          $stage = "target/release/karec-${{ steps.version.outputs.version }}-windows-x64"
+          $stage = "target/release/rhea-${{ steps.version.outputs.version }}-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/karec.exe $stage/
+          Copy-Item target/release/rhea.exe $stage/
           Copy-Item LICENSE $stage/
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
       - name: Build Inno Setup installer
@@ -43,20 +43,20 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $release = (Resolve-Path target/release).Path
-          & $iscc /Q "/DAppVersion=${{ steps.version.outputs.version }}" "/DSourceDir=$release" "/DOutputDir=$release" packaging/windows/karec.iss
+          & $iscc /Q "/DAppVersion=${{ steps.version.outputs.version }}" "/DSourceDir=$release" "/DOutputDir=$release" packaging/windows/rhea.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Checksums
         shell: bash
         run: |
           cd target/release
-          sha256sum karec-*-windows-x64-setup.exe karec.exe karec-*-windows-x64.zip > SHA256SUMS-windows.txt
+          sha256sum rhea-*-windows-x64-setup.exe rhea.exe rhea-*-windows-x64.zip > SHA256SUMS-windows.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: karec-windows-x64
+          name: rhea-windows-x64
           path: |
-            target/release/karec-*-windows-x64-setup.exe
-            target/release/karec.exe
-            target/release/karec-*-windows-x64.zip
+            target/release/rhea-*-windows-x64-setup.exe
+            target/release/rhea.exe
+            target/release/rhea-*-windows-x64.zip
             target/release/SHA256SUMS-windows.txt
 
   linux:
@@ -76,20 +76,20 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p karec-app --locked
+      - run: cargo build --release -p rhea-app --locked
       - name: Package Linux tarball & checksums
         run: |
           ver="${{ steps.version.outputs.version }}"
-          stage="target/release/karec-${ver}-linux-x64"
+          stage="target/release/rhea-${ver}-linux-x64"
           mkdir -p "$stage"
-          cp target/release/karec packaging/linux/karec.desktop packaging/linux/install.sh assets/icon.svg LICENSE "$stage/"
-          tar -C target/release -czf "${stage}.tar.gz" "karec-${ver}-linux-x64"
-          (cd target/release && sha256sum "karec-${ver}-linux-x64.tar.gz" > SHA256SUMS-linux.txt)
+          cp target/release/rhea packaging/linux/rhea.desktop packaging/linux/install.sh assets/icon.svg LICENSE "$stage/"
+          tar -C target/release -czf "${stage}.tar.gz" "rhea-${ver}-linux-x64"
+          (cd target/release && sha256sum "rhea-${ver}-linux-x64.tar.gz" > SHA256SUMS-linux.txt)
       - uses: actions/upload-artifact@v7
         with:
-          name: karec-linux-x64
+          name: rhea-linux-x64
           path: |
-            target/release/karec-*-linux-x64.tar.gz
+            target/release/rhea-*-linux-x64.tar.gz
             target/release/SHA256SUMS-linux.txt
 
   publish:

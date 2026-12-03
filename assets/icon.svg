@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024"
-     role="img" aria-label="Karec icon">
+     role="img" aria-label="Rhea Reel icon">
   <!-- Rounded dark tile -->
   <rect x="32" y="32" width="960" height="960" rx="216" fill="#222222"/>
 
@@ -9,14 +9,14 @@
     <polyline points="715.9,124.3 658.8,148.5 683.0,205.6"/>
   </g>
 
-  <!-- Shared ka-suite split white K -->
-  <g stroke="#ffffff" stroke-width="72" stroke-linecap="round">
-    <line x1="327.4" y1="268.0" x2="327.4" y2="756.0"/>
-    <line x1="497.2" y1="445.4" x2="688.6" y2="268.0"/>
-    <line x1="497.2" y1="578.6" x2="688.6" y2="756.0"/>
+  <!-- Bold geometric split white R -->
+  <g stroke="#ffffff" stroke-width="72" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="354" y1="274" x2="354" y2="750"/>
+    <path d="M 354 274 H 544 A 122 122 0 0 1 544 518 H 354"/>
+    <line x1="523" y1="614" x2="669" y2="750"/>
   </g>
 
-  <!-- Signature red focal mark: concentric broadcast REC tally -->
-  <circle cx="425.4" cy="512.0" r="42" fill="none" stroke="#e8262d" stroke-width="11"/>
-  <circle cx="425.4" cy="512.0" r="18" fill="#e8262d"/>
+  <!-- Signature red focal mark: concentric broadcast REC tally inside the R bowl -->
+  <circle cx="500" cy="396" r="42" fill="none" stroke="#e8262d" stroke-width="11"/>
+  <circle cx="500" cy="396" r="18" fill="#e8262d"/>
 </svg>

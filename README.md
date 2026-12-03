@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Karec: Instant native pure-Rust replay &amp; game clip recorder" width="100%">
+  <img src="assets/banner.svg" alt="Rhea Reel: Instant native pure-Rust replay &amp; game clip recorder" width="100%">
 </p>
 
 <p align="center">
@@ -23,9 +23,9 @@
 
 ---
 
-Instant native replay &amp; game clip recorder for **Windows 10/11** and **Linux (Wayland)** — 100% pure Rust, one portable binary, works across **NVIDIA, AMD, and Intel Arc** GPUs, zero anti-cheat hooks, zero bloat.
+**Rhea Reel** (`rhea`, formerly *Karec*) is an instant native replay &amp; game clip recorder for **Windows 10/11** and **Linux (Wayland)** — 100% pure Rust, one portable binary, works across **NVIDIA, AMD, and Intel Arc** GPUs, zero anti-cheat hooks, zero bloat.
 
-Karec = **Ka**rel + **rec** (*record*). Same family as [Kavox](https://github.com/Aitemaa/Kavox), [Kadex](https://github.com/Aitemaa/Kadex), [Kapix](https://github.com/Aitemaa/Kapix), and [Kalux](https://github.com/Aitemaa/Kalux): the same warm neutral tokens, hairline chrome, and one red accent, with light/dark following your OS theme.
+Named after **Rhea**, the Greek Titaness of time's flow — continuously rolling time in a bounded ring buffer and capturing any moment on demand. **Rhea Reel** is the **R** in the **K · A · R · E · L · I** pure-Rust desktop suite by Karel Ignatius: [Klio Pad](https://github.com/Aitemaa/Kadex) (`klio`, notepad), [Argus Snap](https://github.com/Aitemaa/Kapix) (`argus`, screenshots &amp; OCR), **Rhea Reel** (`rhea`, replay &amp; clip recorder), [Enki Darkroom](https://github.com/Aitemaa/Kalab) (`enki`, non-destructive photo editor), [Lyra Audio](https://github.com/Aitemaa/Kavox) (`lyra`, soundboard &amp; voice changer), and [Iris Loupe](https://github.com/Aitemaa/Kalux) (`iris`, image viewer) — sharing the same warm neutral tokens, hairline chrome, and single `#E8262D` accent, with light/dark following your OS theme.
 
 - **All modern GPUs, zero vendor lock-in:** automatically probes and prefers zero-copy hardware encode on the active display GPU across **NVIDIA NVENC**, **AMD VCN / AMF**, and **Intel Arc / Iris Xe QuickSync** (H.264, HEVC, AV1) — no NVIDIA App, no Adrenalin overlay, no FFmpeg bundled.
 - **100% anti-cheat safe by construction:** compositor-level capture (`IDXGIOutputDuplication` on Windows, `zwlr_screencopy_manager_v1` / PipeWire on Wayland) and standard `RegisterHotKey` / compositor IPC. Zero DLL injection, zero `OpenProcess` on games, zero `WH_KEYBOARD_LL` hooks, zero topmost game overlays.
@@ -38,20 +38,20 @@ Full requirements: [docs/PRD.md](docs/PRD.md).
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/karec-dark.png" alt="Karec dark theme studio deck on CachyOS + Niri with live ring-buffer monitor and capture inspector" width="84%">
+  <img src="docs/screenshots/rhea-dark.png" alt="Rhea Reel dark theme studio deck on CachyOS + Niri with live ring-buffer monitor and capture inspector" width="84%">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/karec-light.png" alt="Karec light theme studio deck with GOP ring timeline, audio channel strips, and recent clips" width="84%">
+  <img src="docs/screenshots/rhea-light.png" alt="Rhea Reel light theme studio deck with GOP ring timeline, audio channel strips, and recent clips" width="84%">
 </p>
 
-<sub>Rendered offscreen by Karec's own renderer (<code>karec --screenshot docs/screenshots/karec-dark.png</code> and <code>--light</code>).</sub>
+<sub>Rendered offscreen by Rhea's own renderer (<code>rhea --screenshot docs/screenshots/rhea-dark.png</code> and <code>--light</code>).</sub>
 
 ## Footprint
 
 Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe) and GitHub Actions (`windows-latest`):
 
-| Metric | NVIDIA App / Medal / OBS (est.) | **Karec Win** | **Karec Linux (Niri)** | PRD target |
+| Metric | NVIDIA App / Medal / OBS (est.) | **Rhea Win** | **Rhea Linux (Niri)** | PRD target |
 | :--- | :--- | :--- | :--- | :--- |
 | **Release binary** | 300–900 MB installed | **1.33 MiB** (1,393,664 B) | **1.29 MiB** (1,348,672 B) | ≤ 3.5 MiB |
 | **Private RAM (idle)** | 150–600 MB | **14.9 MB** (`15,248 KB` RSS) | **12.4 MB** (`12,676 KB` RSS) | ≤ 35 MB |
@@ -63,32 +63,32 @@ Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe)
 
 | Window Key | Global / Niri Bind | Action |
 | :--- | :--- | :--- |
-| `Space` | `Alt+F8` / `karec toggle-replay` | Start or stop instant replay buffer |
-| `S` | `Alt+F10` / `karec save` | Save replay buffer to `faststart` `.mp4` |
-| `R` | `Alt+F9` / `karec record` | Start or stop manual recording |
+| `Space` | `Alt+F8` / `rhea toggle-replay` | Start or stop instant replay buffer |
+| `S` | `Alt+F10` / `rhea save` | Save replay buffer to `faststart` `.mp4` |
+| `R` | `Alt+F9` / `rhea record` | Start or stop manual recording |
 | `M` | `Alt+M` | Toggle microphone mute |
 | `O` | — | Open saved clips folder |
 | `?` | — | Toggle keyboard shortcuts overlay |
 | `Esc` | — | Close overlay or close window |
-| `Ctrl+Q` | `karec quit` | Stop capture and exit cleanly (0 processes) |
+| `Ctrl+Q` | `rhea quit` | Stop capture and exit cleanly (0 processes) |
 
 ## CLI
 
 ```bash
-karec                                          # launch control window
-karec --minimized                              # start replay buffer in background (tray / IPC)
-karec probe [--json]                           # list displays, GPUs (NVIDIA/AMD/Intel), HW encoders
-karec save                                     # IPC: flush replay buffer to .mp4
-karec record                                   # IPC: toggle manual recording
-karec toggle-replay                            # IPC: start/stop replay buffer (alias: toggle-arm)
-karec status                                   # IPC: print live recorder status
-karec quit                                     # IPC: clean shutdown
-karec --version                                # print version
-karec --bench-startup                          # JSON startup + probe + RSS timings
-karec --screenshot out.png [--light]           # offscreen 2x HiDPI PNG render
+rhea                                           # launch control window
+rhea --minimized                               # start replay buffer in background (tray / IPC)
+rhea probe [--json]                            # list displays, GPUs (NVIDIA/AMD/Intel), HW encoders
+rhea save                                      # IPC: flush replay buffer to .mp4
+rhea record                                    # IPC: toggle manual recording
+rhea toggle-replay                             # IPC: start/stop replay buffer (alias: toggle-arm)
+rhea status                                    # IPC: print live recorder status
+rhea quit                                      # IPC: clean shutdown
+rhea --version                                 # print version
+rhea --bench-startup                           # JSON startup + probe + RSS timings
+rhea --screenshot out.png [--light]            # offscreen 2x HiDPI PNG render
 ```
 
-On Linux, override auto-detected GTK theme with `KAREC_THEME=dark` or `KAREC_THEME=light`.
+On Linux, override auto-detected GTK theme with `RHEA_THEME=dark` or `RHEA_THEME=light`.
 
 ## Installing & Building
 
@@ -96,41 +96,41 @@ Requires Rust 1.88+ (edition 2024).
 
 ### Windows
 
-Download `karec-<version>-windows-x64-setup.exe` from Releases (per-user install into `%LOCALAPPDATA%\Programs\Karec` with no admin prompt, optional "Start armed on login" task, clean uninstaller that preserves clips and settings), or grab the standalone portable `karec.exe`.
+Download `rhea-<version>-windows-x64-setup.exe` from Releases (per-user install into `%LOCALAPPDATA%\Programs\Rhea Reel` with no admin prompt, optional "Start armed on login" task, clean uninstaller that preserves clips and settings), or grab the standalone portable `rhea.exe`.
 
 To build from source:
 
 ```powershell
-cargo build --release -p karec-app   # → target\release\karec.exe
+cargo build --release -p rhea-app    # → target\release\rhea.exe
 cargo test --workspace
 ```
 
 ### Linux (Wayland / CachyOS + Niri)
 
 ```bash
-cargo build --release -p karec-app   # → target/release/karec
+cargo build --release -p rhea-app    # → target/release/rhea
 cargo test --workspace
 
-# Install ~/.local/bin/karec, desktop entry, and icon:
+# Install ~/.local/bin/rhea, desktop entry, and icon:
 ./packaging/linux/install.sh
 ```
 
 Or build an Arch / CachyOS package via `cd packaging/arch && makepkg -si`.
 
-Optional Niri snippet (see [`packaging/niri/karec.kdl`](packaging/niri/karec.kdl)):
+Optional Niri snippet (see [`packaging/niri/rhea.kdl`](packaging/niri/rhea.kdl)):
 
 ```kdl
 window-rule {
-    match app-id=r#"^karec$"#
+    match app-id=r#"^rhea$"#
     open-floating true
     default-column-width { fixed 716; }
     default-window-height { fixed 548; }
 }
 
 binds {
-    Alt+F10 { spawn "karec" "save"; }
-    Alt+F9  { spawn "karec" "record"; }
-    Alt+F8  { spawn "karec" "toggle-replay"; }
+    Alt+F10 { spawn "rhea" "save"; }
+    Alt+F9  { spawn "rhea" "record"; }
+    Alt+F8  { spawn "rhea" "toggle-replay"; }
 }
 ```
 

@@ -1,0 +1,15 @@
+// Rhea Reel — Niri window rules & anti-cheat-safe IPC keybinds
+// Include in ~/.config/niri/config.kdl
+
+window-rule {
+    match app-id=r#"^rhea$"#
+    open-floating true
+    default-column-width { fixed 716; }
+    default-window-height { fixed 548; }
+}
+
+binds {
+    Alt+F10 hotkey-overlay-title="Rhea: Save instant replay clip" { spawn "rhea" "save"; }
+    Alt+F9  hotkey-overlay-title="Rhea: Toggle manual recording"  { spawn "rhea" "record"; }
+    Alt+F8  hotkey-overlay-title="Rhea: Toggle replay buffer"     { spawn "rhea" "toggle-replay"; }
+}

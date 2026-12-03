@@ -1,0 +1,13 @@
+[package]
+name = "rhea-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rhea-core = { workspace = true }
+tiny-skia = { workspace = true }
+ab_glyph = { workspace = true }
+png = { workspace = true }
