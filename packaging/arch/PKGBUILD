@@ -1,6 +1,6 @@
 # Maintainer: Ignatius Karel <https://github.com/Aitemaa/Rhea>
 pkgname=rhea
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="Rhea Reel — instant native pure-Rust replay & game clip recorder (NVIDIA, AMD, Intel Arc)"
 arch=('x86_64')
