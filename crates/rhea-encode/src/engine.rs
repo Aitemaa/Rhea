@@ -211,6 +211,44 @@ impl CaptureEngine {
         }
     }
 
+    /// Cleanly stops active replay or manual recording before OS sleep/suspend so the
+    /// fragmented MP4 is finalized and all GPU/DXGI/MFT/WASAPI handles are released before
+    /// the display adapter powers down. Returns `true` if an active capture was stopped.
+    pub fn stop_for_sleep(&mut self) -> bool {
+        let prev_mode = self
+            .shared
+            .lock()
+            .map(|g| g.mode)
+            .unwrap_or(RecorderMode::Idle);
+        let worker_running = self
+            .worker
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        if !prev_mode.is_active() && !worker_running {
+            return false;
+        }
+
+        self.stop_worker();
+
+        let status = match prev_mode {
+            RecorderMode::Recording => "Recording saved · stopped before sleep",
+            _ => "Replay stopped before sleep",
+        };
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.mode = RecorderMode::Idle;
+            guard.ring.clear();
+            guard.stats.fps = 0.0;
+            guard.stats.buffer_used_bytes = 0;
+            guard.stats.buffer_duration_secs = 0.0;
+            guard.stats.recording_elapsed_secs = 0;
+            guard.stats.last_status_message = Some(status.into());
+            if prev_mode == RecorderMode::Recording {
+                guard.recent_clips = scan_recent_clips(&guard.config.output_dir);
+            }
+        }
+        true
+    }
+
     pub fn shutdown(&mut self) {
         self.stop_worker();
     }
@@ -268,12 +306,27 @@ fn capture_worker_loop(
 }
 
 #[cfg(windows)]
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let deadline = Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let chunk = (deadline - now).min(Duration::from_millis(25));
+        thread::sleep(chunk);
+    }
+}
+
+#[cfg(windows)]
 fn run_windows_worker(
     shared: Arc<Mutex<SharedEngine>>,
     audio_gains: Arc<AudioGainState>,
     stop: Arc<AtomicBool>,
     config: RheaConfig,
 ) {
+    const MAX_REBUILD_FAILURES: u32 = 10;
+
     let session_start = Instant::now();
     let mut session = match crate::windows_impl::WindowsCaptureSession::start(
         config.codec,
@@ -283,7 +336,7 @@ fn run_windows_worker(
         config.bitrate_kbps,
         session_start,
     ) {
-        Ok(s) => s,
+        Ok(s) => Some(s),
         Err(err) => {
             if let Ok(mut g) = shared.lock() {
                 g.stats.last_status_message = Some(err);
@@ -332,24 +385,29 @@ fn run_windows_worker(
         })
         .unwrap_or_default();
 
-    if let Ok(mut g) = shared.lock() {
-        g.active_width = session.width;
-        g.active_height = session.height;
-        g.audio_config = active_audio_cfg;
-        g.stats.active_vendor = session.encoder_vendor;
-        g.stats.active_encoder_label =
-            format!("{} · {}", session.encoder_name, session.codec.label());
-        g.stats.zero_copy = session.zero_copy;
-        if let Some(warn) = audio_warning {
-            g.stats.last_status_message = Some(warn);
+    let mut session_dims = (1920u32, 1080u32);
+    if let Some(s) = session.as_ref() {
+        session_dims = (s.width, s.height);
+        if let Ok(mut g) = shared.lock() {
+            g.active_width = s.width;
+            g.active_height = s.height;
+            g.audio_config = active_audio_cfg;
+            g.stats.active_vendor = s.encoder_vendor;
+            g.stats.active_encoder_label = format!("{} · {}", s.encoder_name, s.codec.label());
+            g.stats.zero_copy = s.zero_copy;
+            if let Some(warn) = audio_warning {
+                g.stats.last_status_message = Some(warn);
+            }
         }
     }
 
     let mut fmp4_writer: Option<FragmentedMp4Writer<BufWriter<File>>> = None;
+    let mut fmp4_dims: Option<(u32, u32)> = None;
     let mut rec_start: Option<Instant> = None;
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
     let mut audio_packets = Vec::with_capacity(32);
+    let mut rebuild_failures = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
         let mode = match shared.lock() {
@@ -364,11 +422,65 @@ fn run_windows_worker(
             && let Some(writer) = fmp4_writer.take()
         {
             let _ = writer.finish();
+            fmp4_dims = None;
             rec_start = None;
             if let Ok(mut g) = shared.lock() {
                 g.recent_clips = scan_recent_clips(&g.config.output_dir);
             }
         }
+
+        if session.is_none() {
+            match crate::windows_impl::WindowsCaptureSession::start(
+                config.codec,
+                config.gpu_preference.as_opt(),
+                config.resolution,
+                config.fps,
+                config.bitrate_kbps,
+                session_start,
+            ) {
+                Ok(new_s) => {
+                    rebuild_failures = 0;
+                    let new_dims = (new_s.width, new_s.height);
+                    if fmp4_dims.is_some_and(|d| d != new_dims)
+                        && let Some(writer) = fmp4_writer.take()
+                    {
+                        let _ = writer.finish();
+                        fmp4_dims = None;
+                        rec_start = None;
+                    }
+                    session_dims = new_dims;
+                    if let Ok(mut g) = shared.lock() {
+                        g.active_width = new_s.width;
+                        g.active_height = new_s.height;
+                        g.stats.active_vendor = new_s.encoder_vendor;
+                        g.stats.active_encoder_label =
+                            format!("{} · {}", new_s.encoder_name, new_s.codec.label());
+                        g.stats.zero_copy = new_s.zero_copy;
+                        g.stats.last_status_message = None;
+                    }
+                    session = Some(new_s);
+                }
+                Err(err) => {
+                    rebuild_failures = rebuild_failures.saturating_add(1);
+                    if let Ok(mut g) = shared.lock() {
+                        g.stats.dropped_frames += 1;
+                        g.stats.last_status_message = Some(err);
+                        if rebuild_failures >= MAX_REBUILD_FAILURES {
+                            g.mode = RecorderMode::Idle;
+                        }
+                    }
+                    if rebuild_failures >= MAX_REBUILD_FAILURES {
+                        break;
+                    }
+                    sleep_interruptible(&stop, Duration::from_millis(500));
+                    continue;
+                }
+            }
+        }
+
+        let Some(active_session) = session.as_mut() else {
+            continue;
+        };
 
         if mode == RecorderMode::Recording && fmp4_writer.is_none() {
             let _ = fs::create_dir_all(&config.output_dir);
@@ -380,12 +492,13 @@ fn run_windows_worker(
                     BufWriter::new(file),
                     VideoTrackConfig {
                         codec: config.codec,
-                        width: session.width,
-                        height: session.height,
-                        fps: session.fps,
+                        width: session_dims.0,
+                        height: session_dims.1,
+                        fps: active_session.fps,
                     },
                     active_audio_tracks.clone(),
                 ));
+                fmp4_dims = Some(session_dims);
                 rec_start = Some(Instant::now());
                 if let Ok(mut g) = shared.lock() {
                     g.record_file = Some(path);
@@ -398,7 +511,7 @@ fn run_windows_worker(
             audio.drain_packets(&mut audio_packets);
         }
 
-        match session.step(33) {
+        match active_session.step(33) {
             Ok(packets) => {
                 if !packets.is_empty() {
                     fps_frames += packets.len() as u32;
@@ -433,12 +546,21 @@ fn run_windows_worker(
                     }
                 }
             }
-            Err(err) => {
+            Err(crate::windows_impl::CaptureStepError::Transient(err)) => {
                 if let Ok(mut g) = shared.lock() {
                     g.stats.dropped_frames += 1;
                     g.stats.last_status_message = Some(err);
                 }
-                thread::sleep(Duration::from_millis(200));
+                sleep_interruptible(&stop, Duration::from_millis(150));
+            }
+            Err(crate::windows_impl::CaptureStepError::NeedsRebuild(err)) => {
+                // Drop stale D3D11/DXGI/MFT session completely BEFORE allocating a replacement.
+                session = None;
+                if let Ok(mut g) = shared.lock() {
+                    g.stats.dropped_frames += 1;
+                    g.stats.last_status_message = Some(format!("Resetting capture: {err}"));
+                }
+                sleep_interruptible(&stop, Duration::from_millis(250));
             }
         }
     }
@@ -645,5 +767,45 @@ fn relative_time_label(mtime: SystemTime) -> String {
         format!("{}h ago", s / 3600)
     } else {
         format!("{}d ago", s / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_for_sleep_is_noop_when_idle() {
+        let mut engine = CaptureEngine::new(RheaConfig::default(), &ProbeReport::default());
+        assert!(!engine.stop_for_sleep());
+        let (mode, stats, _) = engine.snapshot_ui();
+        assert_eq!(mode, RecorderMode::Idle);
+        assert_eq!(stats.last_status_message, None);
+    }
+
+    #[test]
+    fn stop_for_sleep_transitions_armed_and_recording_to_idle() {
+        let mut engine = CaptureEngine::new(RheaConfig::default(), &ProbeReport::default());
+        if let Ok(mut guard) = engine.shared.lock() {
+            guard.mode = RecorderMode::Armed;
+        }
+        assert!(engine.stop_for_sleep());
+        let (mode, stats, _) = engine.snapshot_ui();
+        assert_eq!(mode, RecorderMode::Idle);
+        assert_eq!(
+            stats.last_status_message.as_deref(),
+            Some("Replay stopped before sleep")
+        );
+
+        if let Ok(mut guard) = engine.shared.lock() {
+            guard.mode = RecorderMode::Recording;
+        }
+        assert!(engine.stop_for_sleep());
+        let (mode, stats, _) = engine.snapshot_ui();
+        assert_eq!(mode, RecorderMode::Idle);
+        assert_eq!(
+            stats.last_status_message.as_deref(),
+            Some("Recording saved · stopped before sleep")
+        );
     }
 }

@@ -13,7 +13,7 @@ use rhea_core::{
 use rhea_encode::{CaptureEngine, probe_hardware};
 use rhea_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, SliderKind, render_ui};
 use tiny_skia::Pixmap;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DwmSetWindowAttribute,
@@ -34,6 +34,9 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
 };
+use windows::Win32::System::Power::{
+    HPOWERNOTIFY, RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
@@ -42,12 +45,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SW_MINIMIZE, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CW_USEDEFAULT, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_MINIMIZE, SW_SHOW, SetTimer, ShowWindow,
+    TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -190,6 +195,14 @@ impl WinState {
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_TELEMETRY);
             }
+        }
+    }
+
+    fn handle_system_sleep(&mut self) {
+        if self.engine.stop_for_sleep() {
+            self.sync_from_engine();
+            self.update_timer();
+            self.invalidate();
         }
     }
 
@@ -628,6 +641,12 @@ pub fn run_win_gui(
         *cell.borrow_mut() = Some(win_state);
     });
 
+    // Register for both classic S3 sleep and Modern Standby (S0ix) suspend/resume broadcasts.
+    // SAFETY: `hwnd` is a valid top-level window handle; handle is unregistered before exit.
+    let power_notify: Option<HPOWERNOTIFY> =
+        unsafe { RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE) }
+            .ok();
+
     // Spawn Named Pipe IPC server thread for `rhea save` / `rhea quit`.
     let hwnd_raw = hwnd.0 as usize;
     std::thread::spawn(move || ipc_pipe_loop(hwnd_raw));
@@ -653,6 +672,12 @@ pub fn run_win_gui(
         }
     }
 
+    if let Some(handle) = power_notify {
+        // SAFETY: unregistering suspend/resume notification registered above.
+        unsafe {
+            let _ = UnregisterSuspendResumeNotification(handle);
+        }
+    }
     unregister_all_hotkeys(hwnd);
 
     let app = WIN_APP.with(|cell| cell.borrow_mut().take());
@@ -1015,6 +1040,29 @@ unsafe extern "system" fn wnd_proc(
             });
             run_deferred(deferred);
             LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let event = wparam.0 as u32;
+            match event {
+                PBT_APMSUSPEND
+                | PBT_APMRESUMEAUTOMATIC
+                | PBT_APMRESUMESUSPEND
+                | PBT_APMRESUMECRITICAL => {
+                    WIN_APP.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let Some(app) = guard.as_mut()
+                        {
+                            app.handle_system_sleep();
+                        }
+                    });
+                    // Win32 requires returning TRUE (1) for handled `WM_POWERBROADCAST` events.
+                    LRESULT(1)
+                }
+                _ => {
+                    // SAFETY: forwarding unhandled power broadcast events to default procedure.
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
         }
         WM_TIMER => {
             WIN_APP.with(|cell| {

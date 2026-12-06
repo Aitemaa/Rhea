@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -174,7 +174,7 @@ impl WindowsAudioSession {
             return Err("No audio sources enabled".into());
         }
 
-        let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>();
+        let (pkt_tx, pkt_rx) = mpsc::sync_channel::<EncodedPacket>(256);
         let (init_tx, init_rx) = mpsc::channel::<AudioInitResult>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -877,7 +877,7 @@ fn extract_sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
 fn audio_worker_thread(
     cfg: AudioSessionConfig,
     session_start: Instant,
-    pkt_tx: Sender<EncodedPacket>,
+    pkt_tx: SyncSender<EncodedPacket>,
     init_tx: Sender<AudioInitResult>,
     stop: Arc<AtomicBool>,
 ) {
@@ -1039,6 +1039,12 @@ fn audio_worker_thread(
 
         let elapsed_ns = session_start.elapsed().as_nanos();
         let target_frames = ((elapsed_ns * TARGET_SAMPLE_RATE as u128) / 1_000_000_000u128) as u64;
+        // If wall-clock jumped ahead (e.g. system pause/sleep), snap forward instead of
+        // bursting hours of silence into the encoder and channel.
+        let max_lag_frames = (TARGET_SAMPLE_RATE as u64) * 2;
+        if target_frames > encoded_frames.saturating_add(max_lag_frames) {
+            encoded_frames = target_frames;
+        }
 
         let mut produced = 0u32;
         while encoded_frames + AAC_FRAME_SAMPLES as u64 <= target_frames && produced < 6 {
@@ -1127,9 +1133,12 @@ fn audio_worker_thread(
             prev_mic_gain = target_mic_gain;
 
             for pkt in encoded_batch.drain(..) {
-                if pkt_tx.send(pkt).is_err() {
-                    stop.store(true, Ordering::Relaxed);
-                    break;
+                match pkt_tx.try_send(pkt) {
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
         }

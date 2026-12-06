@@ -26,7 +26,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
     IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
@@ -42,22 +44,78 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_8,
+    MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{GUID, Interface};
+use windows::core::{GUID, HRESULT, Interface};
 
 const NV12_POOL_LEN: usize = 4;
+const MAX_CONSECUTIVE_DUPL_FAILURES: u32 = 20;
+const MAX_CONSECUTIVE_NEED_INPUT_TIMEOUTS: u32 = 50;
+const MAX_PTS_JUMP_100NS: i64 = 50_000_000; // 5 seconds
+
+/// Categorized capture/encode step failure so the worker can back off on transient
+/// desktop-duplication interruptions (lock screen, UAC, fullscreen transition) and
+/// perform a full D3D11 + DXGI + MFT rebuild on device removal/reset or encoder stall.
+#[derive(Debug)]
+pub enum CaptureStepError {
+    Transient(String),
+    NeedsRebuild(String),
+}
+
+fn is_fatal_dxgi_code(code: HRESULT) -> bool {
+    code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == DXGI_ERROR_DEVICE_HUNG
+        || code == DXGI_ERROR_DRIVER_INTERNAL_ERROR
+        || code == DXGI_ERROR_SESSION_DISCONNECTED
+        || code == DXGI_ERROR_INVALID_CALL
+        || code == DXGI_ERROR_UNSUPPORTED
+}
+
+/// RAII guard balancing `CoInitializeEx` + `MFStartup` strictly AFTER all COM/MF/D3D11
+/// fields on `WindowsCaptureSession` have been dropped.
+struct MfComGuard {
+    com_ok: bool,
+}
+
+impl MfComGuard {
+    fn init() -> Result<Self, String> {
+        // SAFETY: initialize COM on capture thread; balanced in `Drop` only if succeeded.
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        // SAFETY: `MFStartup` is ref-counted by Windows and balanced in `Drop`.
+        if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
+            if com_ok {
+                // SAFETY: paired with successful `CoInitializeEx` above.
+                unsafe { CoUninitialize() };
+            }
+            return Err(format!("MFStartup failed: {e}"));
+        }
+        Ok(Self { com_ok })
+    }
+}
+
+impl Drop for MfComGuard {
+    fn drop(&mut self) {
+        // SAFETY: declared as the final field of `WindowsCaptureSession` so every COM/MF/D3D11
+        // interface is released before `MFShutdown` and `CoUninitialize` run.
+        unsafe {
+            let _ = MFShutdown();
+            if self.com_ok {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 fn decode_utf16_z(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -278,7 +336,7 @@ pub struct WindowsCaptureSession {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output1: IDXGIOutput1,
-    dupl: IDXGIOutputDuplication,
+    dupl: Option<IDXGIOutputDuplication>,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     video_enum: ID3D11VideoProcessorEnumerator,
@@ -306,6 +364,10 @@ pub struct WindowsCaptureSession {
     frame_index: u64,
     last_slot: Option<usize>,
     last_submit: Instant,
+    consecutive_dupl_failures: u32,
+    consecutive_need_input_timeouts: u32,
+    // IMPORTANT: Keep last so all COM/MF/D3D11 interfaces drop before `MFShutdown`/`CoUninitialize`.
+    _mf_com_guard: MfComGuard,
 }
 
 impl WindowsCaptureSession {
@@ -317,11 +379,7 @@ impl WindowsCaptureSession {
         bitrate_kbps: u32,
         session_start: Instant,
     ) -> Result<Self, String> {
-        // SAFETY: initialize COM & MF on capture thread.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        // SAFETY: `MFStartup` is ref-counted by Windows.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }
-            .map_err(|e| format!("MFStartup failed: {e}"))?;
+        let mf_com_guard = MfComGuard::init()?;
 
         // SAFETY: standard DXGI factory creation.
         let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
@@ -429,7 +487,7 @@ impl WindowsCaptureSession {
             device,
             context,
             output1,
-            dupl,
+            dupl: Some(dupl),
             video_device,
             video_context,
             video_enum,
@@ -457,29 +515,75 @@ impl WindowsCaptureSession {
             frame_index: 0,
             last_slot: None,
             last_submit: Instant::now() - Duration::from_secs(1),
+            consecutive_dupl_failures: 0,
+            consecutive_need_input_timeouts: 0,
+            _mf_com_guard: mf_com_guard,
         })
+    }
+
+    fn check_device_alive(&self, context: &str) -> Result<(), CaptureStepError> {
+        // SAFETY: querying D3D11 device health to detect GPU reset/TDR immediately.
+        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+            return Err(CaptureStepError::NeedsRebuild(format!(
+                "{context} (GPU device removed: {reason})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn reacquire_duplication(&mut self) -> Result<(), CaptureStepError> {
+        // Release the old duplication handle FIRST as required by DXGI before recreating.
+        self.dupl = None;
+        self.check_device_alive("DXGI duplication lost")?;
+        // SAFETY: recreating DXGI output duplication after releasing the old instance.
+        match unsafe { self.output1.DuplicateOutput(&self.device) } {
+            Ok(new_dupl) => {
+                self.dupl = Some(new_dupl);
+                self.consecutive_dupl_failures = 0;
+                Ok(())
+            }
+            Err(err) => {
+                self.consecutive_dupl_failures = self.consecutive_dupl_failures.saturating_add(1);
+                let msg = format!("DXGI DuplicateOutput: {err}");
+                if is_fatal_dxgi_code(err.code())
+                    || self.consecutive_dupl_failures >= MAX_CONSECUTIVE_DUPL_FAILURES
+                {
+                    Err(CaptureStepError::NeedsRebuild(msg))
+                } else {
+                    Err(CaptureStepError::Transient(msg))
+                }
+            }
+        }
     }
 
     /// Acquires the latest screen texture, converts `BGRA -> NV12` on GPU, feeds the Hardware MFT
     /// (handling both async event-driven and sync MFTs), and drains any produced encoded packets.
-    pub fn step(&mut self, timeout_ms: u32) -> Result<Vec<EncodedPacket>, String> {
+    pub fn step(&mut self, timeout_ms: u32) -> Result<Vec<EncodedPacket>, CaptureStepError> {
         let mut packets = Vec::new();
         self.poll_async_events();
-        self.drain_ready_outputs(&mut packets)?;
+        self.drain_ready_outputs(&mut packets)
+            .map_err(CaptureStepError::NeedsRebuild)?;
+
+        if self.dupl.is_none() {
+            self.reacquire_duplication()?;
+        }
 
         let frame_period = Duration::from_micros(1_000_000 / self.fps.max(1) as u64);
         let wait_ms = timeout_ms.min(frame_period.as_millis().clamp(4, 33) as u32);
 
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        // SAFETY: acquiring next desktop duplication frame with timeout.
-        let hr = unsafe {
-            self.dupl
-                .AcquireNextFrame(wait_ms, &mut info, &mut resource)
+        let Some(dupl) = self.dupl.as_ref() else {
+            return Err(CaptureStepError::Transient(
+                "DXGI duplication unavailable".into(),
+            ));
         };
+        // SAFETY: acquiring next desktop duplication frame with timeout.
+        let hr = unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut resource) };
 
         let slot_to_submit: Option<usize> = match hr {
             Ok(()) => {
+                self.consecutive_dupl_failures = 0;
                 let slot = (self.frame_index as usize) % self.nv12_ring.len();
                 let should_blit = self.last_slot.is_none() || info.LastPresentTime != 0;
                 let res_result = if should_blit {
@@ -488,8 +592,13 @@ impl WindowsCaptureSession {
                     Ok(())
                 };
                 // SAFETY: always release DXGI frame even on error.
-                let _ = unsafe { self.dupl.ReleaseFrame() };
-                res_result?;
+                if let Some(dupl) = self.dupl.as_ref() {
+                    let _ = unsafe { dupl.ReleaseFrame() };
+                }
+                if let Err(err) = res_result {
+                    self.check_device_alive(&err)?;
+                    return Err(CaptureStepError::NeedsRebuild(err));
+                }
                 if should_blit {
                     self.last_slot = Some(slot);
                 }
@@ -510,31 +619,47 @@ impl WindowsCaptureSession {
                 }
             }
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
-                // Fullscreen transition / UAC / mode change: re-acquire duplication cleanly.
-                // SAFETY: recreating DXGI output duplication on the same D3D11 device.
-                if let Ok(new_dupl) = unsafe { self.output1.DuplicateOutput(&self.device) } {
-                    self.dupl = new_dupl;
-                }
+                // Fullscreen transition / UAC / display mode change: drop old duplication first
+                // and back off if re-acquisition fails instead of tight-spinning the driver.
+                self.reacquire_duplication()?;
                 return Ok(packets);
             }
-            Err(err) => return Err(format!("AcquireNextFrame: {err}")),
+            Err(err) => {
+                self.check_device_alive("AcquireNextFrame")?;
+                let msg = format!("AcquireNextFrame: {err}");
+                if is_fatal_dxgi_code(err.code()) {
+                    return Err(CaptureStepError::NeedsRebuild(msg));
+                }
+                return Err(CaptureStepError::Transient(msg));
+            }
         };
 
         if let Some(slot) = slot_to_submit {
             let can_submit = if self.event_gen.is_some() {
-                self.wait_for_need_input(&mut packets, Duration::from_millis(40))?
+                self.wait_for_need_input(&mut packets, Duration::from_millis(40))
+                    .map_err(CaptureStepError::NeedsRebuild)?
             } else {
                 true
             };
 
             if can_submit {
+                self.consecutive_need_input_timeouts = 0;
                 self.submit_slot(slot)?;
                 self.last_submit = Instant::now();
+            } else {
+                self.consecutive_need_input_timeouts =
+                    self.consecutive_need_input_timeouts.saturating_add(1);
+                if self.consecutive_need_input_timeouts >= MAX_CONSECUTIVE_NEED_INPUT_TIMEOUTS {
+                    return Err(CaptureStepError::NeedsRebuild(
+                        "Hardware encoder stopped requesting input frames".into(),
+                    ));
+                }
             }
         }
 
         self.poll_async_events();
-        self.drain_ready_outputs(&mut packets)?;
+        self.drain_ready_outputs(&mut packets)
+            .map_err(CaptureStepError::NeedsRebuild)?;
         Ok(packets)
     }
 
@@ -594,54 +719,69 @@ impl WindowsCaptureSession {
         Ok(())
     }
 
-    fn submit_slot(&mut self, slot: usize) -> Result<(), String> {
+    fn submit_slot(&mut self, slot: usize) -> Result<(), CaptureStepError> {
         let frame_dur_100ns = 10_000_000i64 / self.fps.max(1) as i64;
         let now_100ns = (self.session_start.elapsed().as_nanos() / 100) as i64;
+        if self.last_pts_100ns >= 0
+            && now_100ns > self.last_pts_100ns.saturating_add(MAX_PTS_JUMP_100NS)
+        {
+            return Err(CaptureStepError::NeedsRebuild(
+                "Capture clock discontinuity detected".into(),
+            ));
+        }
         let pts_100ns = if self.last_pts_100ns < 0 {
             now_100ns
         } else {
             now_100ns.max(self.last_pts_100ns + 1_000)
         };
-        self.last_pts_100ns = pts_100ns;
-        self.frame_index += 1;
 
         let buf: IMFMediaBuffer = if self.d3d11_bound {
             // SAFETY: wrapping GPU NV12 texture in an `IMFDXGIBuffer` (zero CPU readback).
             unsafe {
                 MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.nv12_ring[slot].0, 0, false)
             }
-            .map_err(|e| format!("MFCreateDXGISurfaceBuffer: {e}"))?
+            .map_err(|e| {
+                CaptureStepError::NeedsRebuild(format!("MFCreateDXGISurfaceBuffer: {e}"))
+            })?
         } else {
-            self.copy_nv12_to_cpu_buffer(slot)?
+            self.copy_nv12_to_cpu_buffer(slot)
+                .map_err(CaptureStepError::NeedsRebuild)?
         };
 
         // SAFETY: creating Media Foundation sample wrapping our buffer.
-        let sample: IMFSample =
-            unsafe { MFCreateSample() }.map_err(|e| format!("MFCreateSample: {e}"))?;
+        let sample: IMFSample = unsafe { MFCreateSample() }
+            .map_err(|e| CaptureStepError::NeedsRebuild(format!("MFCreateSample: {e}")))?;
         // SAFETY: attaching buffer and timestamps to sample.
         unsafe {
             sample
                 .AddBuffer(&buf)
-                .map_err(|e| format!("AddBuffer: {e}"))?;
+                .map_err(|e| CaptureStepError::NeedsRebuild(format!("AddBuffer: {e}")))?;
             sample
                 .SetSampleTime(pts_100ns)
-                .map_err(|e| format!("SetSampleTime: {e}"))?;
+                .map_err(|e| CaptureStepError::NeedsRebuild(format!("SetSampleTime: {e}")))?;
             sample
                 .SetSampleDuration(frame_dur_100ns)
-                .map_err(|e| format!("SetSampleDuration: {e}"))?;
+                .map_err(|e| CaptureStepError::NeedsRebuild(format!("SetSampleDuration: {e}")))?;
         }
 
         // SAFETY: submitting sample to MFT input stream.
         let hr = unsafe { self.mft.ProcessInput(self.in_stream_id, &sample, 0) };
         match hr {
             Ok(()) => {
+                self.last_pts_100ns = pts_100ns;
+                self.frame_index += 1;
                 if self.event_gen.is_some() {
                     self.need_input_tokens = self.need_input_tokens.saturating_sub(1);
                 }
                 Ok(())
             }
             Err(err) if err.code() == MF_E_NOTACCEPTING => Ok(()),
-            Err(err) => Err(format!("MFT ProcessInput: {err}")),
+            Err(err) => {
+                self.check_device_alive("MFT ProcessInput")?;
+                Err(CaptureStepError::NeedsRebuild(format!(
+                    "MFT ProcessInput: {err}"
+                )))
+            }
         }
     }
 
@@ -886,13 +1026,14 @@ impl WindowsCaptureSession {
 
 impl Drop for WindowsCaptureSession {
     fn drop(&mut self) {
-        // SAFETY: shutting down MFT stream cleanly and balancing `MFStartup`.
+        // Drop duplication handle first and flush MFT without blocking on `COMMAND_DRAIN`.
+        // `_mf_com_guard` runs `MFShutdown` + `CoUninitialize` after all COM fields drop.
+        self.dupl = None;
+        // SAFETY: notifying MFT of stream end while COM and MF are still initialized.
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            let _ = MFShutdown();
         }
     }
 }
