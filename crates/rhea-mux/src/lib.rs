@@ -60,12 +60,20 @@ impl Default for AudioTrackConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoColor {
+    #[default]
+    Unspecified,
+    Bt709Limited,
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoTrackConfig {
     pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub color: VideoColor,
 }
 
 struct PreparedSample {
@@ -806,6 +814,15 @@ fn build_video_stsd(video_cfg: &VideoTrackConfig, codec_box: &VideoCodecBox) -> 
     entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth 24
     entry.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined -1
     entry.extend_from_slice(&cfg_box);
+    if video_cfg.color == VideoColor::Bt709Limited {
+        let mut nclx = Vec::with_capacity(11);
+        nclx.extend_from_slice(b"nclx");
+        nclx.extend_from_slice(&1u16.to_be_bytes()); // primaries BT.709
+        nclx.extend_from_slice(&1u16.to_be_bytes()); // transfer BT.709
+        nclx.extend_from_slice(&1u16.to_be_bytes()); // matrix BT.709
+        nclx.push(0); // limited range
+        entry.extend_from_slice(&mp4_box(b"colr", &nclx));
+    }
 
     let sample_entry = mp4_box(&fourcc, &entry);
     let mut stsd = Vec::with_capacity(4 + sample_entry.len());
@@ -1218,6 +1235,7 @@ mod tests {
                 width: 16,
                 height: 16,
                 fps: 60,
+                color: VideoColor::Unspecified,
             },
             Some(&AudioTrackConfig::default()),
         )
@@ -1235,6 +1253,33 @@ mod tests {
         }
         assert_eq!(boxes, vec!["ftyp", "moov", "mdat"]);
         assert_eq!(pos, bytes.len());
+    }
+
+    #[test]
+    fn video_stsd_writes_colr_only_when_color_is_known() {
+        let codec_box = VideoCodecBox::AvcC {
+            sps: vec![0x67, 0x64, 0x00, 0x2A],
+            pps: vec![0x68, 0xEE],
+        };
+        let mut cfg = VideoTrackConfig {
+            codec: VideoCodec::H264,
+            width: 16,
+            height: 16,
+            fps: 60,
+            color: VideoColor::Unspecified,
+        };
+        let plain = build_video_stsd(&cfg, &codec_box);
+        assert!(!plain.windows(4).any(|w| w == b"colr"));
+
+        cfg.color = VideoColor::Bt709Limited;
+        let tagged = build_video_stsd(&cfg, &codec_box);
+        let at = tagged.windows(4).position(|w| w == b"colr").unwrap();
+        assert_eq!(
+            u32::from_be_bytes(tagged[at - 4..at].try_into().unwrap()),
+            19
+        );
+        assert_eq!(&tagged[at + 4..at + 15], b"nclx\0\x01\0\x01\0\x01\0");
+        assert_eq!(tagged.len(), plain.len() + 19);
     }
 
     #[test]
@@ -1283,6 +1328,7 @@ mod tests {
                 width: 16,
                 height: 16,
                 fps: 60,
+                color: VideoColor::Unspecified,
             },
         );
         writer
@@ -1319,6 +1365,7 @@ mod tests {
                 width: 16,
                 height: 16,
                 fps: 60,
+                color: VideoColor::Unspecified,
             },
             vec![
                 (TrackKind::AudioDesktop, AudioTrackConfig::default()),

@@ -1,12 +1,12 @@
 ; Rhea Reel Windows Installer (Inno Setup 6)
 ; Build from repo root:
-;   ISCC.exe /DAppVersion=0.2.2 /DSourceDir=<abs>\target\release /DOutputDir=<abs>\target\release packaging\windows\rhea.iss
+;   ISCC.exe /DAppVersion=0.2.3 /DSourceDir=<abs>\target\release /DOutputDir=<abs>\target\release packaging\windows\rhea.iss
 ;
 ; Installs per user by default (no admin prompt) into %LOCALAPPDATA%\Programs\Rhea Reel.
 ; User config in %APPDATA%\rhea and saved clips in %USERPROFILE%\Videos\Rhea are never touched.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.2"
+  #define AppVersion "0.2.3"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\release"

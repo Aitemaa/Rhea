@@ -10,7 +10,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio_gain::AudioGainState;
 use rhea_core::{GopRingBuffer, LiveStats, ProbeReport, RecentClip, RecorderMode, RheaConfig};
-use rhea_mux::{AudioTrackConfig, FragmentedMp4Writer, VideoTrackConfig, mux_faststart_mp4};
+use rhea_mux::{
+    AudioTrackConfig, FragmentedMp4Writer, VideoColor, VideoTrackConfig, mux_faststart_mp4,
+};
+
+#[cfg(windows)]
+const CAPTURE_COLOR: VideoColor = VideoColor::Bt709Limited;
+#[cfg(not(windows))]
+const CAPTURE_COLOR: VideoColor = VideoColor::Unspecified;
 
 #[derive(Debug)]
 struct SharedEngine {
@@ -167,6 +174,7 @@ impl CaptureEngine {
                 width: guard.active_width,
                 height: guard.active_height,
                 fps: guard.config.fps,
+                color: CAPTURE_COLOR,
             };
             let acfg = if !snap.audio_desktop.is_empty() || !snap.audio_mic.is_empty() {
                 Some(guard.audio_config.clone())
@@ -495,6 +503,7 @@ fn run_windows_worker(
                         width: session_dims.0,
                         height: session_dims.1,
                         fps: active_session.fps,
+                        color: CAPTURE_COLOR,
                     },
                     active_audio_tracks.clone(),
                 ));
@@ -516,7 +525,9 @@ fn run_windows_worker(
                 if !packets.is_empty() {
                     fps_frames += packets.len() as u32;
                 }
+                let skipped = active_session.take_skipped_frames();
                 if let Ok(mut g) = shared.lock() {
+                    g.stats.dropped_frames += skipped;
                     for pkt in packets {
                         if let Some(writer) = fmp4_writer.as_mut() {
                             let _ = writer.write_video_packet(&pkt);
@@ -635,6 +646,7 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
                             width: enc_w,
                             height: enc_h,
                             fps: target_fps,
+                            color: VideoColor::Unspecified,
                         },
                     ));
                     rec_start = Some(Instant::now());
