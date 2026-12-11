@@ -259,6 +259,7 @@ mod tests {
                 width: 64,
                 height: 64,
                 fps: 30,
+                color: rhea_mux::VideoColor::Unspecified,
             },
             None,
         )

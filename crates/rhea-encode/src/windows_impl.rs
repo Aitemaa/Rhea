@@ -15,16 +15,19 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
@@ -33,16 +36,19 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
-    MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFNominalRange_16_235, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
@@ -50,8 +56,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_8,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -62,6 +71,8 @@ const NV12_POOL_LEN: usize = 4;
 const MAX_CONSECUTIVE_DUPL_FAILURES: u32 = 20;
 const MAX_CONSECUTIVE_NEED_INPUT_TIMEOUTS: u32 = 50;
 const MAX_PTS_JUMP_100NS: i64 = 50_000_000; // 5 seconds
+const MAX_FRAMES_BEHIND: u32 = 2;
+const QUALITY_PRESET_MAX_PIXEL_RATE: u64 = 2560 * 1440 * 60;
 
 /// Categorized capture/encode step failure so the worker can back off on transient
 /// desktop-duplication interruptions (lock screen, UAC, fullscreen transition) and
@@ -112,6 +123,31 @@ impl Drop for MfComGuard {
             let _ = MFShutdown();
             if self.com_ok {
                 CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Raises the process timer resolution to 1 ms so frame-pacing waits and sleeps are not
+/// rounded up to the 15.6 ms default tick.
+struct TimerResolutionGuard {
+    active: bool,
+}
+
+impl TimerResolutionGuard {
+    fn new() -> Self {
+        // SAFETY: plain winmm call; balanced in `Drop` only when it succeeded.
+        let active = unsafe { timeBeginPeriod(1) } == 0;
+        Self { active }
+    }
+}
+
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: paired with the successful `timeBeginPeriod(1)` above.
+            unsafe {
+                timeEndPeriod(1);
             }
         }
     }
@@ -363,9 +399,11 @@ pub struct WindowsCaptureSession {
     last_pts_100ns: i64,
     frame_index: u64,
     last_slot: Option<usize>,
-    last_submit: Instant,
+    next_due: Instant,
+    skipped_frames: u64,
     consecutive_dupl_failures: u32,
     consecutive_need_input_timeouts: u32,
+    _timer_resolution: TimerResolutionGuard,
     // IMPORTANT: Keep last so all COM/MF/D3D11 interfaces drop before `MFShutdown`/`CoUninitialize`.
     _mf_com_guard: MfComGuard,
 }
@@ -450,6 +488,7 @@ impl WindowsCaptureSession {
         // SAFETY: creating video processor instance 0.
         let video_proc = unsafe { video_device.CreateVideoProcessor(&video_enum, 0) }
             .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
+        set_video_processor_bt709(&video_context, &video_proc);
 
         // Allocate a small pool of NV12 VRAM surfaces so async hardware encoding never races with blits.
         let nv12_ring = create_nv12_pool(&device, &video_device, &video_enum, out_w, out_h)?;
@@ -514,9 +553,11 @@ impl WindowsCaptureSession {
             last_pts_100ns: -1,
             frame_index: 0,
             last_slot: None,
-            last_submit: Instant::now() - Duration::from_secs(1),
+            next_due: Instant::now(),
+            skipped_frames: 0,
             consecutive_dupl_failures: 0,
             consecutive_need_input_timeouts: 0,
+            _timer_resolution: TimerResolutionGuard::new(),
             _mf_com_guard: mf_com_guard,
         })
     }
@@ -568,8 +609,9 @@ impl WindowsCaptureSession {
             self.reacquire_duplication()?;
         }
 
-        let frame_period = Duration::from_micros(1_000_000 / self.fps.max(1) as u64);
-        let wait_ms = timeout_ms.min(frame_period.as_millis().clamp(4, 33) as u32);
+        let frame_period = Duration::from_nanos(1_000_000_000 / self.fps.max(1) as u64);
+        let until_due = self.next_due.saturating_duration_since(Instant::now());
+        let wait_ms = timeout_ms.min(until_due.as_micros().div_ceil(1000) as u32);
 
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -581,7 +623,7 @@ impl WindowsCaptureSession {
         // SAFETY: acquiring next desktop duplication frame with timeout.
         let hr = unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut resource) };
 
-        let slot_to_submit: Option<usize> = match hr {
+        match hr {
             Ok(()) => {
                 self.consecutive_dupl_failures = 0;
                 let slot = (self.frame_index as usize) % self.nv12_ring.len();
@@ -602,22 +644,8 @@ impl WindowsCaptureSession {
                 if should_blit {
                     self.last_slot = Some(slot);
                 }
-                // Pace submissions to target FPS so 144Hz/165Hz/240Hz monitors stay lip-synced with audio.
-                if self.frame_index == 0 || self.last_submit.elapsed() >= frame_period {
-                    self.last_slot
-                } else {
-                    None
-                }
             }
-            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // Static desktop/menu: pace steady frames from the last captured NV12 surface so
-                // replay buffer fills immediately and playback stays smooth CFR.
-                if self.last_submit.elapsed() >= frame_period {
-                    self.last_slot
-                } else {
-                    None
-                }
-            }
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                 // Fullscreen transition / UAC / display mode change: drop old duplication first
                 // and back off if re-acquisition fails instead of tight-spinning the driver.
@@ -632,7 +660,13 @@ impl WindowsCaptureSession {
                 }
                 return Err(CaptureStepError::Transient(msg));
             }
-        };
+        }
+
+        let now = Instant::now();
+        if self.frame_index == 0 {
+            self.next_due = now;
+        }
+        let slot_to_submit = self.last_slot.filter(|_| now >= self.next_due);
 
         if let Some(slot) = slot_to_submit {
             let can_submit = if self.event_gen.is_some() {
@@ -644,8 +678,13 @@ impl WindowsCaptureSession {
 
             if can_submit {
                 self.consecutive_need_input_timeouts = 0;
-                self.submit_slot(slot)?;
-                self.last_submit = Instant::now();
+                let pts_100ns = (self
+                    .next_due
+                    .saturating_duration_since(self.session_start)
+                    .as_nanos()
+                    / 100) as i64;
+                self.submit_slot(slot, pts_100ns)?;
+                self.advance_schedule(frame_period);
             } else {
                 self.consecutive_need_input_timeouts =
                     self.consecutive_need_input_timeouts.saturating_add(1);
@@ -719,7 +758,23 @@ impl WindowsCaptureSession {
         Ok(())
     }
 
-    fn submit_slot(&mut self, slot: usize) -> Result<(), CaptureStepError> {
+    /// Moves the deadline forward by exactly one frame so output stays constant-rate regardless
+    /// of the monitor refresh rate; skips ahead when the encoder has fallen too far behind.
+    fn advance_schedule(&mut self, frame_period: Duration) {
+        self.next_due += frame_period;
+        let behind = Instant::now().saturating_duration_since(self.next_due);
+        if behind > frame_period * MAX_FRAMES_BEHIND {
+            let skip = (behind.as_nanos() / frame_period.as_nanos()) as u32;
+            self.next_due += frame_period * skip;
+            self.skipped_frames += u64::from(skip);
+        }
+    }
+
+    pub fn take_skipped_frames(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped_frames)
+    }
+
+    fn submit_slot(&mut self, slot: usize, due_pts_100ns: i64) -> Result<(), CaptureStepError> {
         let frame_dur_100ns = 10_000_000i64 / self.fps.max(1) as i64;
         let now_100ns = (self.session_start.elapsed().as_nanos() / 100) as i64;
         if self.last_pts_100ns >= 0
@@ -730,9 +785,9 @@ impl WindowsCaptureSession {
             ));
         }
         let pts_100ns = if self.last_pts_100ns < 0 {
-            now_100ns
+            due_pts_100ns
         } else {
-            now_100ns.max(self.last_pts_100ns + 1_000)
+            due_pts_100ns.max(self.last_pts_100ns + 1_000)
         };
 
         let buf: IMFMediaBuffer = if self.d3d11_bound {
@@ -1400,16 +1455,29 @@ fn configure_single_mft(
         false
     };
 
-    // 4. Best-effort ICodecAPI tuning (low latency + 2-second GOP for crisp instant replays).
+    // 4. Best-effort ICodecAPI tuning: peak-constrained VBR, quality preset, 2-second GOP.
     if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-        let low_lat = VARIANT::from(true);
+        let bitrate_bps = bitrate_kbps.saturating_mul(1000);
+        let pixel_rate = u64::from(width) * u64::from(height) * u64::from(fps);
+        let quality_vs_speed: u32 = if pixel_rate <= QUALITY_PRESET_MAX_PIXEL_RATE {
+            100
+        } else {
+            50
+        };
+        let low_lat = VARIANT::from(false);
+        let rc_mode = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+        let quality = VARIANT::from(quality_vs_speed);
         let gop = VARIANT::from(fps.max(1).saturating_mul(2));
-        let mean_br = VARIANT::from(bitrate_kbps.saturating_mul(1000));
+        let mean_br = VARIANT::from(bitrate_bps);
+        let max_br = VARIANT::from(bitrate_bps.saturating_add(bitrate_bps / 2));
         // SAFETY: passing valid `VARIANT` values to optional `ICodecAPI` properties.
         unsafe {
             let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &quality);
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
         }
     }
 
@@ -1491,6 +1559,7 @@ fn set_output_media_type(
             out_type
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64_pair(1, 1))
                 .map_err(|e| format!("SetUINT64 PAR: {e}"))?;
+            set_bt709_attributes(&out_type);
             if with_profile {
                 match codec {
                     VideoCodec::H264 => {
@@ -1543,6 +1612,7 @@ fn set_input_media_type(
                 let _ = candidate.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_pair(width, height));
                 let _ = candidate.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_pair(fps.max(1), 1));
                 let _ = candidate.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64_pair(1, 1));
+                set_bt709_attributes(&candidate);
                 if mft.SetInputType(in_stream_id, &candidate, 0).is_ok() {
                     return Ok(());
                 }
@@ -1573,8 +1643,51 @@ fn set_input_media_type(
         in_type
             .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64_pair(1, 1))
             .map_err(|e| format!("SetUINT64 in PAR: {e}"))?;
+        set_bt709_attributes(&in_type);
         mft.SetInputType(in_stream_id, &in_type, 0)
             .map_err(|e| format!("MFT SetInputType: {e}"))?;
     }
     Ok(())
+}
+
+fn set_bt709_attributes(mt: &IMFMediaType) {
+    // SAFETY: best-effort colorimetry attributes on a valid media type.
+    unsafe {
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+    }
+}
+
+/// Full-range sRGB desktop in, BT.709 limited-range NV12 out.
+fn set_video_processor_bt709(
+    video_context: &ID3D11VideoContext,
+    video_proc: &ID3D11VideoProcessor,
+) {
+    if let Ok(ctx1) = video_context.cast::<ID3D11VideoContext1>() {
+        // SAFETY: setting color spaces on a valid video processor owned by this context's device.
+        unsafe {
+            ctx1.VideoProcessorSetStreamColorSpace1(
+                video_proc,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            ctx1.VideoProcessorSetOutputColorSpace1(
+                video_proc,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+        }
+        return;
+    }
+    // Bitfield: Usage:1, RGB_Range:1, YCbCr_Matrix:1, YCbCr_xvYCC:1, Nominal_Range:2.
+    let input = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+    let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+        _bitfield: (1 << 2) | (1 << 4),
+    };
+    // SAFETY: setting color spaces on a valid video processor with stack-allocated descriptors.
+    unsafe {
+        video_context.VideoProcessorSetStreamColorSpace(video_proc, 0, &input);
+        video_context.VideoProcessorSetOutputColorSpace(video_proc, &output);
+    }
 }
