@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "rhea-app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "embed-manifest",
  "rhea-core",
@@ -232,11 +232,11 @@ dependencies = [
 
 [[package]]
 name = "rhea-core"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "rhea-encode"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rhea-core",
  "rhea-mux",
@@ -248,14 +248,14 @@ dependencies = [
 
 [[package]]
 name = "rhea-mux"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rhea-core",
 ]
 
 [[package]]
 name = "rhea-ui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ab_glyph",
  "png",
