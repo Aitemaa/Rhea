@@ -11,7 +11,7 @@ use std::ptr;
 use rhea_core::config::default_config_path;
 use rhea_core::{
     AppState, HotkeyBinding, HotkeyKey, HotkeyModifiers, HotkeySlot, RecorderMode, RheaConfig,
-    ThemeMode, UiAction,
+    ThemeMode, UiAction, diag,
 };
 use rhea_encode::{CaptureEngine, probe_hardware};
 use rhea_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, SliderKind, render_ui};
@@ -35,6 +35,8 @@ use wayrs_protocols::xdg_decoration_unstable_v1::{
     ZxdgDecorationManagerV1, zxdg_toplevel_decoration_v1,
 };
 use wayrs_protocols::xdg_shell::{XdgSurface, XdgToplevel, XdgWmBase, xdg_surface, xdg_toplevel};
+
+use crate::debug_report;
 
 pub fn ipc_socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -187,6 +189,22 @@ impl WaylandApp {
                 let _ = std::fs::create_dir_all(&self.state.config.output_dir);
                 open_path_linux(&self.state.config.output_dir);
             }
+            UiAction::SaveDebugReport => {
+                self.state.apply_action(UiAction::SaveDebugReport);
+                self.state.stats.last_status_message = Some(
+                    match debug_report::save(&self.state.config, &self.state.probe) {
+                        Ok(path) => {
+                            open_path_linux(&debug_report::log_dir());
+                            format!(
+                                "Saved {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            )
+                        }
+                        Err(e) => e,
+                    },
+                );
+                self.dirty = true;
+            }
             UiAction::OpenClip(idx) => {
                 if let Some(clip) = self.state.recent_clips.get(idx) {
                     open_path_linux(&clip.path);
@@ -232,6 +250,7 @@ impl WaylandApp {
             }
             other => {
                 self.state.apply_action(other);
+                diag::set_debug(self.state.config.debug_mode);
                 self.engine.update_config(self.state.config.clone());
                 self.save_config();
                 self.dirty = true;
@@ -397,6 +416,7 @@ pub fn run_linux_gui(
     theme: ThemeMode,
     config: RheaConfig,
     start_minimized: bool,
+    previous_run_crashed: bool,
 ) -> Result<(), String> {
     let mut conn =
         Connection::<WaylandApp>::connect().map_err(|e| format!("Wayland connect failed: {e}"))?;
@@ -456,6 +476,7 @@ pub fn run_linux_gui(
     let probe = probe_hardware();
     let mut engine = CaptureEngine::new(config.clone(), &probe);
     let mut state = AppState::new(theme, config, probe);
+    state.previous_run_crashed = previous_run_crashed;
     state.recent_clips = rhea_encode::scan_recent_clips(&state.config.output_dir);
     if start_minimized || state.config.start_armed {
         engine.set_mode(RecorderMode::Armed);

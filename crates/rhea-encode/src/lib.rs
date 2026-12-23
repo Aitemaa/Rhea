@@ -15,6 +15,8 @@ pub mod win_audio;
 #[cfg(windows)]
 mod win_sched;
 #[cfg(windows)]
+pub mod win_sysinfo;
+#[cfg(windows)]
 pub mod windows_impl;
 
 pub use engine::{CaptureEngine, scan_recent_clips};

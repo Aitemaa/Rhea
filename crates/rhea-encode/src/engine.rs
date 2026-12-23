@@ -10,9 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio_gain::AudioGainState;
 #[cfg(windows)]
-use crate::packet_sink::{CaptureLog, RecordingSink};
+use crate::packet_sink::RecordingSink;
+use rhea_core::clock::timestamp_slug;
+use rhea_core::diag::{self, Stage};
 #[cfg(windows)]
-use rhea_core::config::default_config_path;
+use rhea_core::health::Finding;
+use rhea_core::health::{CaptureWindow, describe_clip};
 use rhea_core::{GopRingBuffer, LiveStats, ProbeReport, RecentClip, RecorderMode, RheaConfig};
 use rhea_mux::{
     AudioTrackConfig, FragmentedMp4Writer, VideoColor, VideoTrackConfig, mux_faststart_mp4,
@@ -22,6 +25,14 @@ use rhea_mux::{
 const CAPTURE_COLOR: VideoColor = VideoColor::Bt709Limited;
 #[cfg(not(windows))]
 const CAPTURE_COLOR: VideoColor = VideoColor::Unspecified;
+
+#[cfg(windows)]
+const MAX_CAPTURE_FPS: u32 = 240;
+#[cfg(not(windows))]
+const MAX_CAPTURE_FPS: u32 = 30;
+
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
+const DEBUG_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct SharedEngine {
@@ -130,12 +141,14 @@ impl CaptureEngine {
             }
         }
         if let Some(mode) = restart_mode {
+            diag::log("settings changed, restarting capture");
             self.stop_worker();
             self.set_mode(mode);
         }
     }
 
     pub fn set_mode(&mut self, mode: RecorderMode) {
+        diag::log(format!("mode {}", mode.badge_label()));
         match mode {
             RecorderMode::Idle => {
                 self.stop_worker();
@@ -164,6 +177,15 @@ impl CaptureEngine {
     }
 
     pub fn save_replay(&self) -> Result<PathBuf, String> {
+        let result = self.write_replay();
+        if let Err(e) = &result {
+            diag::log(format!("replay save failed: {e}"));
+        }
+        result
+    }
+
+    fn write_replay(&self) -> Result<PathBuf, String> {
+        let snapshot_start = Instant::now();
         let (snapshot, video_cfg, audio_cfg, output_dir) = {
             let mut guard = self
                 .shared
@@ -191,8 +213,10 @@ impl CaptureEngine {
         };
 
         let start = Instant::now();
+        let snapshot_ms = (start - snapshot_start).as_millis();
         let mp4_bytes = mux_faststart_mp4(&snapshot, &video_cfg, audio_cfg.as_ref())
             .map_err(|e| format!("MP4 mux: {e}"))?;
+        let mux_ms = start.elapsed().as_millis();
 
         fs::create_dir_all(&output_dir)
             .map_err(|e| format!("create output dir {}: {e}", output_dir.display()))?;
@@ -204,6 +228,12 @@ impl CaptureEngine {
         fs::rename(&tmp_path, &final_path).map_err(|e| format!("finalize clip: {e}"))?;
 
         let elapsed_ms = start.elapsed().as_millis();
+        let pts: Vec<u64> = snapshot.video.iter().map(|p| p.pts_us).collect();
+        diag::log(format!(
+            "saved {filename} snapshot_ms={snapshot_ms} mux_ms={mux_ms} write_ms={} {}",
+            elapsed_ms - mux_ms,
+            describe_clip(&pts, video_cfg.fps.min(MAX_CAPTURE_FPS))
+        ));
         let recent_clips = scan_recent_clips(&output_dir);
         if let Ok(mut guard) = self.shared.lock() {
             guard.stats.last_status_message = Some(format!(
@@ -241,6 +271,7 @@ impl CaptureEngine {
             return false;
         }
 
+        diag::log("stopping capture before sleep");
         self.stop_worker();
 
         let status = match prev_mode {
@@ -305,6 +336,14 @@ fn capture_worker_loop(
         let Ok(g) = shared.lock() else { return };
         g.config.clone()
     };
+    diag::enter(Stage::Starting);
+    diag::log(format!(
+        "capture starting: {} {} fps {} {} kbps",
+        config.codec.label(),
+        config.fps,
+        config.resolution.label(),
+        config.bitrate_kbps
+    ));
 
     #[cfg(windows)]
     {
@@ -316,6 +355,31 @@ fn capture_worker_loop(
         let _ = audio_gains;
         run_linux_worker(shared, stop, config);
     }
+
+    diag::enter(Stage::Idle);
+    diag::log("capture stopped");
+}
+
+fn log_interval() -> Duration {
+    if diag::debug_enabled() {
+        DEBUG_LOG_INTERVAL
+    } else {
+        LOG_INTERVAL
+    }
+}
+
+#[cfg(windows)]
+fn log_session(session: &crate::windows_impl::WindowsCaptureSession, bitrate_kbps: u32) {
+    diag::log(format!(
+        "encoder {} {} {}x{}@{} {bitrate_kbps}kbps zero_copy={} {}",
+        session.encoder_name,
+        session.codec.label(),
+        session.width,
+        session.height,
+        session.fps,
+        session.zero_copy,
+        session.settings,
+    ));
 }
 
 #[cfg(windows)]
@@ -339,7 +403,8 @@ fn run_windows_worker(
     config: RheaConfig,
 ) {
     const MAX_REBUILD_FAILURES: u32 = 10;
-    const LOG_INTERVAL: Duration = Duration::from_secs(10);
+    const MAX_SLOW_FRAME_LINES: u32 = 5;
+    const REPEATED_ERROR_INTERVAL: Duration = Duration::from_secs(10);
 
     let mmcss = crate::win_sched::MmcssGuard::new(windows::core::w!("Capture"));
     let unthrottled = crate::win_sched::disable_background_throttling();
@@ -355,6 +420,7 @@ fn run_windows_worker(
     ) {
         Ok(s) => Some(s),
         Err(err) => {
+            diag::log(format!("capture could not start: {err}"));
             if let Ok(mut g) = shared.lock() {
                 g.stats.last_status_message = Some(err);
                 g.mode = RecorderMode::Idle;
@@ -402,6 +468,9 @@ fn run_windows_worker(
         })
         .unwrap_or_default();
 
+    if let Some(warn) = &audio_warning {
+        diag::log(format!("audio: {warn}"));
+    }
     let mut session_dims = (1920u32, 1080u32);
     if let Some(s) = session.as_ref() {
         session_dims = (s.width, s.height);
@@ -418,22 +487,18 @@ fn run_windows_worker(
         }
     }
 
-    let log = CaptureLog::create(&default_config_path().with_file_name("capture.log"));
+    diag::log(format!(
+        "windows {} mmcss={} unthrottled={unthrottled}",
+        crate::win_sysinfo::windows_version(),
+        mmcss.is_active()
+    ));
     if let Some(s) = session.as_ref() {
-        log.line(format!(
-            "rhea {} | {} {} {}x{}@{} {}kbps zero_copy={} | mmcss={} unthrottled={unthrottled} {}",
-            env!("CARGO_PKG_VERSION"),
-            s.encoder_name,
-            s.codec.label(),
-            s.width,
-            s.height,
-            s.fps,
-            config.bitrate_kbps,
-            s.zero_copy,
-            mmcss.is_active(),
-            s.settings,
-        ));
+        log_session(s, config.bitrate_kbps);
     }
+    let mut monitor = crate::win_sysinfo::SystemMonitor::start();
+    let mut store_us = 0u64;
+    let mut slow_frame_lines = 0u32;
+    let mut last_error: Option<(String, Instant)> = None;
     let mut log_window_start = Instant::now();
     let mut log_packets = 0u32;
 
@@ -471,6 +536,7 @@ fn run_windows_worker(
         }
 
         if session.is_none() {
+            diag::enter(Stage::Starting);
             match crate::windows_impl::WindowsCaptureSession::start(
                 config.codec,
                 config.gpu_preference.as_opt(),
@@ -499,10 +565,15 @@ fn run_windows_worker(
                         g.stats.zero_copy = new_s.zero_copy;
                         g.stats.last_status_message = None;
                     }
+                    log_session(&new_s, config.bitrate_kbps);
                     session = Some(new_s);
                 }
                 Err(err) => {
                     rebuild_failures = rebuild_failures.saturating_add(1);
+                    diag::enter(Stage::Starting);
+                    diag::log(format!(
+                        "capture restart attempt {rebuild_failures} failed: {err}"
+                    ));
                     if let Ok(mut g) = shared.lock() {
                         g.stats.dropped_frames += 1;
                         g.stats.last_status_message = Some(err);
@@ -554,6 +625,8 @@ fn run_windows_worker(
         fps_frames += packets.len() as u32;
         log_packets += packets.len() as u32;
 
+        diag::enter(Stage::Storing);
+        let store_start = Instant::now();
         if let Some(sink) = recording.as_ref() {
             for pkt in packets.iter().chain(&audio_packets) {
                 sink.write(pkt);
@@ -580,30 +653,60 @@ fn run_windows_worker(
         }
         audio_packets.clear();
 
+        let frame_store_us = store_start.elapsed().as_micros() as u64;
+        store_us = store_us.max(frame_store_us);
+
+        if diag::debug_enabled() && slow_frame_lines < MAX_SLOW_FRAME_LINES {
+            let (late_us, stages) = active_session.last_frame();
+            let slowest = [
+                late_us,
+                stages.acquire_us,
+                stages.convert_us,
+                stages.encoder_us,
+                frame_store_us,
+            ];
+            let period_us = 1_000_000 / u64::from(active_session.fps.max(1));
+            if slowest.iter().any(|&us| us > period_us) {
+                slow_frame_lines += 1;
+                let [late, acquire, convert, encoder, store] = slowest.map(|us| us as f32 / 1000.0);
+                diag::log(format!(
+                    "slow frame late_ms={late:.1} acquire_ms={acquire:.1} convert_ms={convert:.1} encoder_ms={encoder:.1} store_ms={store:.1}"
+                ));
+            }
+        }
+
         let log_elapsed = log_window_start.elapsed();
-        if log_elapsed >= LOG_INTERVAL {
-            let h = active_session.take_health();
-            log.line(format!(
-                "t={}s fps={:.1} new={} repeated={} dropped={} backlog_max={} late_max_ms={:.1} surfaces={} reordered={} audio_gaps={}",
-                session_start.elapsed().as_secs(),
-                log_packets as f32 / log_elapsed.as_secs_f32(),
-                h.new_frames,
-                h.repeated_frames,
-                h.dropped_frames,
-                h.max_backlog,
-                h.max_late_us as f32 / 1000.0,
-                active_session.surface_count(),
-                h.reordered_outputs,
-                audio_session.as_ref().map_or(0, |a| a.take_underruns()),
-            ));
+        if log_elapsed >= log_interval() {
+            let mut window = CaptureWindow {
+                seconds: log_elapsed.as_secs_f32(),
+                encoded_frames: log_packets,
+                audio_gaps: audio_session.as_ref().map_or(0, |a| a.take_underruns()),
+                ..active_session.take_health()
+            };
+            window.stages.store_us = store_us;
+            diag::log(window.to_line());
+            if diag::debug_enabled() {
+                diag::log(monitor.sample(active_session.device()));
+            }
             log_packets = 0;
+            store_us = 0;
+            slow_frame_lines = 0;
             log_window_start = Instant::now();
         }
 
         match step {
             Ok(()) => {}
             Err(crate::windows_impl::CaptureStepError::Transient(err)) => {
-                log.line(format!("interrupted: {err}"));
+                let repeated = last_error.as_ref().is_some_and(|(previous, at)| {
+                    *previous == err && at.elapsed() < REPEATED_ERROR_INTERVAL
+                });
+                if !repeated {
+                    diag::log(format!(
+                        "capture interrupted: {err} {}",
+                        Finding::CaptureInterrupted.tag()
+                    ));
+                    last_error = Some((err.clone(), Instant::now()));
+                }
                 if let Ok(mut g) = shared.lock() {
                     g.stats.dropped_frames += 1;
                     g.stats.last_status_message = Some(err);
@@ -611,9 +714,12 @@ fn run_windows_worker(
                 sleep_interruptible(&stop, Duration::from_millis(150));
             }
             Err(crate::windows_impl::CaptureStepError::NeedsRebuild(err)) => {
+                diag::log(format!(
+                    "capture restarting: {err} {}",
+                    Finding::CaptureInterrupted.tag()
+                ));
                 // Drop stale D3D11/DXGI/MFT session completely BEFORE allocating a replacement.
                 session = None;
-                log.line(format!("rebuild: {err}"));
                 if let Ok(mut g) = shared.lock() {
                     g.stats.dropped_frames += 1;
                     g.stats.last_status_message = Some(format!("Resetting capture: {err}"));
@@ -623,6 +729,7 @@ fn run_windows_worker(
         }
     }
 
+    diag::enter(Stage::Stopping);
     drop(audio_session);
     if let Some(sink) = recording.take() {
         drop(sink);
@@ -641,10 +748,12 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
     let start_clock = Instant::now();
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
+    let mut window = CaptureWindow::default();
+    let mut log_window_start = Instant::now();
 
     // On Linux Wayland/Niri, capture via pure-Rust zwlr_screencopy_manager_v1.
     // Encode with pure-Rust H.264 I-PCM baseline scaled cleanly to keep CPU low on Wayland SHM capture.
-    let target_fps = config.fps.clamp(1, 30);
+    let target_fps = config.fps.clamp(1, MAX_CAPTURE_FPS);
     let frame_period = Duration::from_micros(1_000_000 / target_fps as u64);
 
     while !stop.load(Ordering::Relaxed) {
@@ -657,7 +766,17 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
             break;
         }
 
+        if log_window_start.elapsed() >= log_interval() {
+            window.seconds = log_window_start.elapsed().as_secs_f32();
+            window.target_fps = target_fps;
+            diag::log(std::mem::take(&mut window).to_line());
+            log_window_start = Instant::now();
+        }
+
+        diag::enter(Stage::Acquiring);
         if let Some(frame) = crate::linux::capture_wayland_frame() {
+            let acquired = tick_start.elapsed();
+            window.stages.acquire_us = window.stages.acquire_us.max(acquired.as_micros() as u64);
             // Keep SHM software-fallback I-PCM frames compact (640x360 aligned to 16px) so ring buffer stays fast.
             let enc_w = ((frame.width.min(640)) / 16).max(1) * 16;
             let enc_h = ((frame.height.min(360)) / 16).max(1) * 16;
@@ -678,6 +797,11 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
                 is_keyframe: true,
                 data: data.into(),
             };
+            let encoded = tick_start.elapsed() - acquired;
+            window.stages.encoder_us = window.stages.encoder_us.max(encoded.as_micros() as u64);
+            window.encoded_frames += 1;
+            window.new_frames += 1;
+            window.screen_updates += 1;
             frame_idx += 1;
             fps_frames += 1;
 
@@ -726,6 +850,7 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
                 }
             }
         } else {
+            window.dropped_frames += 1;
             if let Ok(mut g) = shared.lock() {
                 g.stats.dropped_frames += 1;
             }
@@ -737,7 +862,11 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
         if spent < frame_period {
             thread::sleep(frame_period - spent);
         }
+        window.max_late_us = window
+            .max_late_us
+            .max(spent.saturating_sub(frame_period).as_micros() as u64);
     }
+    diag::enter(Stage::Stopping);
 
     if let Some(writer) = fmp4_writer.take() {
         let _ = writer.finish();
@@ -782,36 +911,6 @@ pub fn scan_recent_clips(dir: &Path) -> Vec<RecentClip> {
     }
     found.sort_by_key(|a| std::cmp::Reverse(a.0));
     found.into_iter().take(8).map(|(_, c)| c).collect()
-}
-
-fn timestamp_slug() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Compact UTC-ish numeric slug without pulling chrono.
-    let days = secs / 86_400;
-    let tod = secs % 86_400;
-    let h = tod / 3600;
-    let m = (tod % 3600) / 60;
-    let s = tod % 60;
-    let (y, mo, d) = civil_from_days(days as i64);
-    format!("{y:04}-{mo:02}-{d:02}_{h:02}-{m:02}-{s:02}")
-}
-
-/// Howard Hinnant's civil-from-days algorithm (zero external date crates).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
 }
 
 fn relative_time_label(mtime: SystemTime) -> String {

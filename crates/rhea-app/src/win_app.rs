@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use rhea_core::config::default_config_path;
 use rhea_core::{
     AppState, HotkeyBinding, HotkeyConfig, HotkeyKey, HotkeyModifiers, HotkeySlot, Palette,
-    RecorderMode, RheaConfig, ThemeMode, UiAction,
+    RecorderMode, RheaConfig, ThemeMode, UiAction, diag,
 };
 use rhea_encode::{CaptureEngine, probe_hardware};
 use rhea_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, SliderKind, render_ui};
@@ -49,13 +49,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClientRect, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_MINIMIZE, SW_SHOW, SetTimer, ShowWindow,
-    TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
+use crate::debug_report;
 use crate::theme_os::detect_os_theme;
 
 const PIPE_NAME: PCWSTR = w!("\\\\.\\pipe\\rhea-ipc");
@@ -302,6 +303,20 @@ impl WinState {
                 let _ = std::fs::create_dir_all(&dir);
                 return Some(DeferredWinAction::OpenPath(dir));
             }
+            UiAction::SaveDebugReport => {
+                self.state.apply_action(UiAction::SaveDebugReport);
+                self.invalidate();
+                match debug_report::save(&self.state.config, &self.state.probe) {
+                    Ok(path) => {
+                        self.state.stats.last_status_message = Some(format!(
+                            "Saved {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                        return Some(DeferredWinAction::OpenPath(debug_report::log_dir()));
+                    }
+                    Err(e) => self.state.stats.last_status_message = Some(e),
+                }
+            }
             UiAction::OpenClip(idx) => {
                 if let Some(clip) = self.state.recent_clips.get(idx) {
                     return Some(DeferredWinAction::OpenPath(clip.path.clone()));
@@ -367,6 +382,7 @@ impl WinState {
             other => {
                 let theme_changed = matches!(other, UiAction::ToggleTheme);
                 self.state.apply_action(other);
+                diag::set_debug(self.state.config.debug_mode);
                 self.engine.update_config(self.state.config.clone());
                 self.save_config();
                 if theme_changed {
@@ -558,6 +574,7 @@ pub fn run_win_gui(
     theme: ThemeMode,
     config: RheaConfig,
     start_minimized: bool,
+    previous_run_crashed: bool,
 ) -> Result<(), String> {
     // SAFETY: retrieving current module handle.
     let hinstance =
@@ -615,6 +632,7 @@ pub fn run_win_gui(
     let probe = probe_hardware();
     let mut engine = CaptureEngine::new(config.clone(), &probe);
     let mut state = AppState::new(theme, config, probe);
+    state.previous_run_crashed = previous_run_crashed;
     state.recent_clips = rhea_encode::scan_recent_clips(&state.config.output_dir);
     if start_minimized || state.config.start_armed {
         engine.set_mode(RecorderMode::Armed);
@@ -1073,6 +1091,19 @@ unsafe extern "system" fn wnd_proc(
                     app.invalidate();
                 }
             });
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                WIN_APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut()
+                    {
+                        app.engine.shutdown();
+                    }
+                });
+                diag::finish();
+            }
             LRESULT(0)
         }
         WM_CLOSE => {

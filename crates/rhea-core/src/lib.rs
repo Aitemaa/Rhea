@@ -1,7 +1,10 @@
 //! Zero-dependency core domain logic for Rhea Reel.
 
+pub mod clock;
 pub mod config;
+pub mod diag;
 pub mod gpu;
+pub mod health;
 pub mod hotkey;
 pub mod ring;
 pub mod state;

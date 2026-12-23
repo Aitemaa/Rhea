@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio_fifo::{AudioFifo, CUSHION_FRAMES};
 use crate::audio_gain::{AudioGainState, ramp_gain, soft_limit_f32_to_i16};
-use rhea_core::{AudioDeviceInfo, AudioDeviceKind, AudioMixMode, EncodedPacket, TrackKind};
+use rhea_core::{AudioDeviceInfo, AudioDeviceKind, AudioMixMode, EncodedPacket, TrackKind, diag};
 use rhea_mux::{AudioCodec, AudioTrackConfig};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
@@ -248,6 +248,7 @@ struct WasapiCaptureStream {
     resample_frac: f64,
     prev_frame: (f32, f32),
     has_prev: bool,
+    failed: bool,
     fifo: AudioFifo,
 }
 
@@ -308,6 +309,7 @@ impl WasapiCaptureStream {
             resample_frac: 0.0,
             prev_frame: (0.0, 0.0),
             has_prev: false,
+            failed: false,
             fifo: AudioFifo::default(),
         })
     }
@@ -316,8 +318,15 @@ impl WasapiCaptureStream {
         loop {
             // SAFETY: querying next WASAPI packet length.
             let next_frames = match unsafe { self.capture.GetNextPacketSize() } {
-                Ok(n) if n > 0 => n,
-                _ => break,
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    if !self.failed {
+                        self.failed = true;
+                        diag::log(format!("audio device stopped working: {e}"));
+                    }
+                    break;
+                }
             };
 
             let mut data_ptr: *mut u8 = ptr::null_mut();
@@ -1042,6 +1051,7 @@ fn audio_worker_thread(
         // bursting hours of silence into the encoder and channel.
         let max_lag_frames = (TARGET_SAMPLE_RATE as u64) * 2;
         if target_frames > encoded_frames.saturating_add(max_lag_frames) {
+            diag::log("audio jumped ahead after a pause of over 2 s");
             encoded_frames = target_frames;
             for s in [desktop_stream.as_mut(), mic_stream.as_mut()]
                 .into_iter()
