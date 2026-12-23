@@ -88,6 +88,8 @@ rhea --bench-startup                           # JSON startup + probe + RSS timi
 rhea --screenshot out.png [--light]            # offscreen 2x HiDPI PNG render
 ```
 
+On Windows, each capture session writes a health log (frame rate, repeated and dropped frames, encoder backlog, audio gaps) to `%APPDATA%\rhea\capture.log`.
+
 On Linux, override auto-detected GTK theme with `RHEA_THEME=dark` or `RHEA_THEME=light`.
 
 ## Installing & Building

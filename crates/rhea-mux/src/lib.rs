@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use rhea_core::{EncodedPacket, RingSnapshot, TrackKind, VideoCodec};
 
@@ -77,8 +78,9 @@ pub struct VideoTrackConfig {
 }
 
 struct PreparedSample {
-    data: Vec<u8>,
+    size: u32,
     duration_ticks: u32,
+    composition_offset: i32,
     is_keyframe: bool,
     offset_in_mdat: u64,
 }
@@ -96,6 +98,32 @@ enum VideoCodecBox {
     Av1C {
         config_obus: Vec<u8>,
     },
+}
+
+fn us_to_ticks(us: u64, timescale: u32) -> u64 {
+    ((us as u128 * timescale as u128 + 500_000) / 1_000_000) as u64
+}
+
+/// Derives `(duration, composition offset)` per sample from presentation times in decode order.
+/// Offsets are non-zero only when the encoder emitted reordered (B) frames.
+fn video_timing(pts_us: &[u64], end_us: u64) -> Vec<(u32, i32)> {
+    let pts: Vec<u64> = pts_us
+        .iter()
+        .map(|&us| us_to_ticks(us, VIDEO_TIMESCALE))
+        .collect();
+    let mut dts = pts.clone();
+    dts.sort_unstable();
+    for i in 1..dts.len() {
+        dts[i] = dts[i].max(dts[i - 1] + 1);
+    }
+    let end = us_to_ticks(end_us, VIDEO_TIMESCALE);
+    (0..pts.len())
+        .map(|i| {
+            let next = dts.get(i + 1).copied().unwrap_or(end);
+            let duration = next.saturating_sub(dts[i]).max(1) as u32;
+            (duration, (pts[i] as i64 - dts[i] as i64) as i32)
+        })
+        .collect()
 }
 
 /// Splits an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL units.
@@ -239,34 +267,30 @@ pub fn mux_faststart_mp4(
     let mut mdat_payload = Vec::new();
     let mut video_samples = Vec::with_capacity(snapshot.video.len());
 
-    let default_frame_ticks = VIDEO_TIMESCALE / video_cfg.fps.max(1);
-    for (idx, pkt) in snapshot.video.iter().enumerate() {
+    let mut pts_us = Vec::with_capacity(snapshot.video.len());
+    let mut end_us = 0u64;
+    for pkt in &snapshot.video {
         let converted =
             prepare_video_sample(video_cfg.codec, &pkt.data, &mut sps, &mut pps, &mut vps);
         if converted.is_empty() {
             continue;
         }
-        let duration_ticks = if idx + 1 < snapshot.video.len() {
-            let delta_us = snapshot.video[idx + 1].pts_us.saturating_sub(pkt.pts_us);
-            if delta_us > 0 {
-                ((delta_us * VIDEO_TIMESCALE as u64) / 1_000_000).max(1) as u32
-            } else {
-                default_frame_ticks
-            }
-        } else if pkt.duration_us > 0 {
-            ((pkt.duration_us as u64 * VIDEO_TIMESCALE as u64) / 1_000_000).max(1) as u32
-        } else {
-            default_frame_ticks
-        };
-
+        pts_us.push(pkt.pts_us);
+        end_us = end_us.max(packet_end_us(pkt, video_cfg.fps));
         let offset = mdat_payload.len() as u64;
         mdat_payload.extend_from_slice(&converted);
         video_samples.push(PreparedSample {
-            data: converted,
-            duration_ticks,
+            size: converted.len() as u32,
+            duration_ticks: 0,
+            composition_offset: 0,
             is_keyframe: pkt.is_keyframe,
             offset_in_mdat: offset,
         });
+    }
+    for (sample, (duration, offset)) in video_samples.iter_mut().zip(video_timing(&pts_us, end_us))
+    {
+        sample.duration_ticks = duration;
+        sample.composition_offset = offset;
     }
 
     if video_samples.is_empty() {
@@ -346,6 +370,15 @@ pub fn mux_faststart_mp4(
     Ok(out)
 }
 
+fn packet_end_us(pkt: &EncodedPacket, fps: u32) -> u64 {
+    let duration = if pkt.duration_us > 0 {
+        u64::from(pkt.duration_us)
+    } else {
+        1_000_000 / u64::from(fps.max(1))
+    };
+    pkt.pts_us.saturating_add(duration)
+}
+
 fn audio_duration_ticks(pkt: &EncodedPacket, acfg: &AudioTrackConfig) -> u32 {
     let default_ticks = match acfg.codec {
         AudioCodec::AacLc => 1024,
@@ -372,8 +405,9 @@ fn collect_audio_samples(
         let offset = mdat_payload.len() as u64;
         mdat_payload.extend_from_slice(&pkt.data);
         out.push(PreparedSample {
-            data: pkt.data.clone(),
+            size: pkt.data.len() as u32,
             duration_ticks,
+            composition_offset: 0,
             is_keyframe: true,
             offset_in_mdat: offset,
         });
@@ -381,13 +415,27 @@ fn collect_audio_samples(
     out
 }
 
+struct FragmentSample {
+    data: Arc<[u8]>,
+    duration_ticks: u32,
+    composition_offset: i32,
+    is_keyframe: bool,
+}
+
+struct PendingVideo {
+    data: Arc<[u8]>,
+    pts_us: u64,
+    end_us: u64,
+    is_keyframe: bool,
+}
+
 struct FragmentedAudioTrack {
     track_id: u32,
     kind: TrackKind,
     label: &'static str,
     cfg: AudioTrackConfig,
-    base_decode_time: u64,
-    pending_samples: Vec<(Vec<u8>, u32, bool)>,
+    next_decode_time: u64,
+    pending: Vec<EncodedPacket>,
 }
 
 /// Crash-safe fragmented MP4 (`fMP4`) streaming writer for direct-to-disk manual recording.
@@ -400,8 +448,10 @@ pub struct FragmentedMp4Writer<W: Write> {
     pps: Option<Vec<u8>>,
     vps: Option<Vec<u8>>,
     seq_number: u32,
-    base_decode_time: u64,
-    pending_samples: Vec<(Vec<u8>, u32, bool)>,
+    /// Presentation time of the first recorded keyframe; all tracks are written relative to it.
+    origin_us: Option<u64>,
+    next_decode_time: u64,
+    pending: Vec<PendingVideo>,
 }
 
 impl<W: Write> FragmentedMp4Writer<W> {
@@ -430,8 +480,8 @@ impl<W: Write> FragmentedMp4Writer<W> {
                     kind,
                     label,
                     cfg,
-                    base_decode_time: 0,
-                    pending_samples: Vec::new(),
+                    next_decode_time: 0,
+                    pending: Vec::new(),
                 }
             })
             .collect();
@@ -444,8 +494,9 @@ impl<W: Write> FragmentedMp4Writer<W> {
             pps: None,
             vps: None,
             seq_number: 1,
-            base_decode_time: 0,
-            pending_samples: Vec::new(),
+            origin_us: None,
+            next_decode_time: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -461,17 +512,22 @@ impl<W: Write> FragmentedMp4Writer<W> {
             return Ok(());
         }
 
-        if pkt.is_keyframe && !self.pending_samples.is_empty() {
-            self.flush_fragment()?;
+        if self.origin_us.is_none() {
+            if !pkt.is_keyframe {
+                return Ok(());
+            }
+            self.origin_us = Some(pkt.pts_us);
         }
 
-        let ticks = if pkt.duration_us > 0 {
-            ((pkt.duration_us as u64 * VIDEO_TIMESCALE as u64) / 1_000_000).max(1) as u32
-        } else {
-            VIDEO_TIMESCALE / self.video_cfg.fps.max(1)
-        };
-        self.pending_samples
-            .push((converted, ticks, pkt.is_keyframe));
+        if pkt.is_keyframe && !self.pending.is_empty() {
+            self.flush_fragment(Some(pkt.pts_us))?;
+        }
+        self.pending.push(PendingVideo {
+            data: converted.into(),
+            pts_us: pkt.pts_us,
+            end_us: packet_end_us(pkt, self.video_cfg.fps),
+            is_keyframe: pkt.is_keyframe,
+        });
 
         if !self.init_written && self.headers_ready() {
             self.write_init_segment()?;
@@ -487,24 +543,17 @@ impl<W: Write> FragmentedMp4Writer<W> {
             return Ok(());
         };
         // Avoid accumulating unbounded audio before the first video IDR arrives.
-        if !self.init_written
-            && self.pending_samples.is_empty()
-            && track.pending_samples.len() > 240
-        {
-            track.pending_samples.remove(0);
+        if self.origin_us.is_none() && track.pending.len() > 240 {
+            track.pending.remove(0);
         }
-        let ticks = audio_duration_ticks(pkt, &track.cfg);
-        track.pending_samples.push((pkt.data.clone(), ticks, true));
+        track.pending.push(pkt.clone());
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<W, MuxError> {
-        let has_audio = self
-            .audio_tracks
-            .iter()
-            .any(|t| !t.pending_samples.is_empty());
-        if !self.pending_samples.is_empty() || (self.init_written && has_audio) {
-            self.flush_fragment()?;
+        let has_audio = self.audio_tracks.iter().any(|t| !t.pending.is_empty());
+        if !self.pending.is_empty() || (self.init_written && has_audio) {
+            self.flush_fragment(None)?;
         }
         self.writer.flush()?;
         Ok(self.writer)
@@ -561,62 +610,86 @@ impl<W: Write> FragmentedMp4Writer<W> {
         Ok(())
     }
 
-    fn flush_fragment(&mut self) -> Result<(), MuxError> {
+    fn flush_fragment(&mut self, next_pts_us: Option<u64>) -> Result<(), MuxError> {
         if !self.init_written {
             if !self.headers_ready() {
-                self.pending_samples.clear();
+                self.pending.clear();
                 for t in &mut self.audio_tracks {
-                    t.pending_samples.clear();
+                    t.pending.clear();
                 }
                 return Ok(());
             }
             self.write_init_segment()?;
         }
 
-        let has_any = !self.pending_samples.is_empty()
-            || self
-                .audio_tracks
+        let origin_us = self.origin_us.unwrap_or(0);
+        let mut mdat_body = Vec::new();
+        let mut fragments: Vec<TrackFragment> = Vec::new();
+
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            let pts: Vec<u64> = pending
                 .iter()
-                .any(|t| !t.pending_samples.is_empty());
-        if !has_any {
+                .map(|p| p.pts_us.saturating_sub(origin_us))
+                .collect();
+            let last_end = pending.iter().map(|p| p.end_us).max().unwrap_or(0);
+            let end_us = next_pts_us.unwrap_or(last_end).saturating_sub(origin_us);
+            let samples = pending
+                .into_iter()
+                .zip(video_timing(&pts, end_us))
+                .map(|(p, (duration_ticks, composition_offset))| FragmentSample {
+                    data: p.data,
+                    duration_ticks,
+                    composition_offset,
+                    is_keyframe: p.is_keyframe,
+                })
+                .collect();
+            let first_pts = pts.iter().copied().min().unwrap_or(0);
+            fragments.push(TrackFragment::append(
+                1,
+                us_to_ticks(first_pts, VIDEO_TIMESCALE),
+                &mut self.next_decode_time,
+                samples,
+                &mut mdat_body,
+            ));
+        }
+
+        for track in &mut self.audio_tracks {
+            track.pending.retain(|p| p.pts_us >= origin_us);
+            let Some(first) = track.pending.first() else {
+                continue;
+            };
+            let rate = track.cfg.sample_rate;
+            let start =
+                us_to_ticks(first.pts_us, rate).saturating_sub(us_to_ticks(origin_us, rate));
+            let cfg = &track.cfg;
+            let samples = track
+                .pending
+                .drain(..)
+                .map(|p| FragmentSample {
+                    duration_ticks: audio_duration_ticks(&p, cfg),
+                    composition_offset: 0,
+                    is_keyframe: true,
+                    data: p.data,
+                })
+                .collect();
+            fragments.push(TrackFragment::append(
+                track.track_id,
+                start,
+                &mut track.next_decode_time,
+                samples,
+                &mut mdat_body,
+            ));
+        }
+
+        if fragments.is_empty() {
             return Ok(());
         }
 
-        let mut mdat_body = Vec::new();
-        let mut traf_specs: Vec<TrafSpec<'_>> = Vec::new();
-
-        if !self.pending_samples.is_empty() {
-            let off = mdat_body.len();
-            for (data, _, _) in &self.pending_samples {
-                mdat_body.extend_from_slice(data);
-            }
-            traf_specs.push(TrafSpec {
-                track_id: 1,
-                base_decode_time: self.base_decode_time,
-                samples: &self.pending_samples,
-                rel_mdat_offset: off,
-            });
-        }
-
-        for track in &self.audio_tracks {
-            if !track.pending_samples.is_empty() {
-                let off = mdat_body.len();
-                for (data, _, _) in &track.pending_samples {
-                    mdat_body.extend_from_slice(data);
-                }
-                traf_specs.push(TrafSpec {
-                    track_id: track.track_id,
-                    base_decode_time: track.base_decode_time,
-                    samples: &track.pending_samples,
-                    rel_mdat_offset: off,
-                });
-            }
-        }
-
         // Two-pass moof build: data_offset is fixed 4-byte i32 per trun, so probe length == final length.
-        let moof_probe = build_moof_multi(self.seq_number, &traf_specs, 0);
+        let moof_probe = build_moof_multi(self.seq_number, &fragments, 0);
         let mdat_base = (moof_probe.len() + 8) as i32;
-        let moof = build_moof_multi(self.seq_number, &traf_specs, mdat_base);
+        let moof = build_moof_multi(self.seq_number, &fragments, mdat_base);
         debug_assert_eq!(moof_probe.len(), moof.len());
 
         self.writer.write_all(&moof)?;
@@ -625,18 +698,6 @@ impl<W: Write> FragmentedMp4Writer<W> {
         self.writer.write_all(b"mdat")?;
         self.writer.write_all(&mdat_body)?;
         self.writer.flush()?;
-
-        for (_, dur, _) in &self.pending_samples {
-            self.base_decode_time = self.base_decode_time.saturating_add(*dur as u64);
-        }
-        self.pending_samples.clear();
-
-        for track in &mut self.audio_tracks {
-            for (_, dur, _) in &track.pending_samples {
-                track.base_decode_time = track.base_decode_time.saturating_add(*dur as u64);
-            }
-            track.pending_samples.clear();
-        }
 
         self.seq_number += 1;
         Ok(())
@@ -916,6 +977,20 @@ fn build_stts(samples: &[PreparedSample]) -> Vec<u8> {
     full_box(b"stts", 0, 0, &p)
 }
 
+/// Present only for reordered streams; version 1 carries signed offsets.
+fn build_ctts(samples: &[PreparedSample]) -> Option<Vec<u8>> {
+    if samples.iter().all(|s| s.composition_offset == 0) {
+        return None;
+    }
+    let mut p = Vec::with_capacity(4 + samples.len() * 8);
+    p.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for s in samples {
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&s.composition_offset.to_be_bytes());
+    }
+    Some(full_box(b"ctts", 1, 0, &p))
+}
+
 fn build_stss(samples: &[PreparedSample]) -> Vec<u8> {
     let keys: Vec<u32> = samples
         .iter()
@@ -945,7 +1020,7 @@ fn build_stsz(samples: &[PreparedSample]) -> Vec<u8> {
     p.extend_from_slice(&0u32.to_be_bytes()); // variable sizes
     p.extend_from_slice(&(samples.len() as u32).to_be_bytes());
     for s in samples {
-        p.extend_from_slice(&(s.data.len() as u32).to_be_bytes());
+        p.extend_from_slice(&s.size.to_be_bytes());
     }
     full_box(b"stsz", 0, 0, &p)
 }
@@ -976,6 +1051,9 @@ fn build_moov(
     let mut v_stbl = Vec::new();
     v_stbl.extend_from_slice(&build_video_stsd(video_cfg, codec_box));
     v_stbl.extend_from_slice(&build_stts(video_samples));
+    if let Some(ctts) = build_ctts(video_samples) {
+        v_stbl.extend_from_slice(&ctts);
+    }
     v_stbl.extend_from_slice(&build_stss(video_samples));
     v_stbl.extend_from_slice(&build_stsc_one_per_chunk());
     v_stbl.extend_from_slice(&build_stsz(video_samples));
@@ -1128,39 +1206,78 @@ fn build_fragmented_moov(
     mp4_box(b"moov", &moov_body)
 }
 
-struct TrafSpec<'a> {
+struct TrackFragment {
     track_id: u32,
     base_decode_time: u64,
-    samples: &'a [(Vec<u8>, u32, bool)],
+    samples: Vec<FragmentSample>,
     rel_mdat_offset: usize,
+}
+
+impl TrackFragment {
+    /// Appends sample data to `mdat` and anchors the fragment at its real start time.
+    fn append(
+        track_id: u32,
+        start: u64,
+        next_decode_time: &mut u64,
+        samples: Vec<FragmentSample>,
+        mdat: &mut Vec<u8>,
+    ) -> Self {
+        let rel_mdat_offset = mdat.len();
+        let base_decode_time = start.max(*next_decode_time);
+        let mut total = 0u64;
+        for s in &samples {
+            mdat.extend_from_slice(&s.data);
+            total += u64::from(s.duration_ticks);
+        }
+        *next_decode_time = base_decode_time + total;
+        Self {
+            track_id,
+            base_decode_time,
+            samples,
+            rel_mdat_offset,
+        }
+    }
 }
 
 fn build_moof_multi(
     seq_number: u32,
-    traf_specs: &[TrafSpec<'_>],
+    fragments: &[TrackFragment],
     mdat_base_offset: i32,
 ) -> Vec<u8> {
     let mfhd = full_box(b"mfhd", 0, 0, &seq_number.to_be_bytes());
     let mut moof_p = Vec::new();
     moof_p.extend_from_slice(&mfhd);
 
-    for spec in traf_specs {
+    for spec in fragments {
         // tfhd: default-base-is-moof (0x020000)
         let tfhd = full_box(b"tfhd", 0, 0x02_0000, &spec.track_id.to_be_bytes());
         let tfdt = full_box(b"tfdt", 1, 0, &spec.base_decode_time.to_be_bytes());
         let data_offset = mdat_base_offset + spec.rel_mdat_offset as i32;
 
-        // trun flags: data-offset-present (0x01) | sample-duration (0x100) | sample-size (0x200) | sample-flags (0x400)
-        let mut trun_p = Vec::with_capacity(8 + spec.samples.len() * 12);
+        // trun flags: data-offset-present (0x01) | sample-duration (0x100) | sample-size (0x200)
+        // | sample-flags (0x400) | signed composition offset (0x800, version 1)
+        let reordered = spec.samples.iter().any(|s| s.composition_offset != 0);
+        let mut trun_p = Vec::with_capacity(8 + spec.samples.len() * 16);
         trun_p.extend_from_slice(&(spec.samples.len() as u32).to_be_bytes());
         trun_p.extend_from_slice(&data_offset.to_be_bytes());
-        for (data, dur, is_key) in spec.samples {
-            trun_p.extend_from_slice(&dur.to_be_bytes());
-            trun_p.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let flags: u32 = if *is_key { 0x0200_0000 } else { 0x0101_0000 };
+        for sample in &spec.samples {
+            trun_p.extend_from_slice(&sample.duration_ticks.to_be_bytes());
+            trun_p.extend_from_slice(&(sample.data.len() as u32).to_be_bytes());
+            let flags: u32 = if sample.is_keyframe {
+                0x0200_0000
+            } else {
+                0x0101_0000
+            };
             trun_p.extend_from_slice(&flags.to_be_bytes());
+            if reordered {
+                trun_p.extend_from_slice(&sample.composition_offset.to_be_bytes());
+            }
         }
-        let trun = full_box(b"trun", 0, 0x00_0701, &trun_p);
+        let trun = if reordered {
+            full_box(b"trun", 1, 0x00_0F01, &trun_p)
+        } else {
+            full_box(b"trun", 0, 0x00_0701, &trun_p)
+        };
 
         let mut traf_p = Vec::new();
         traf_p.extend_from_slice(&tfhd);
@@ -1205,7 +1322,7 @@ mod tests {
                     dts_us: 0,
                     duration_us: 16_667,
                     is_keyframe: true,
-                    data: idr.clone(),
+                    data: idr.clone().into(),
                 },
                 EncodedPacket {
                     track: TrackKind::Video,
@@ -1213,7 +1330,7 @@ mod tests {
                     dts_us: 16_667,
                     duration_us: 16_667,
                     is_keyframe: false,
-                    data: vec![0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33],
+                    data: vec![0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33].into(),
                 },
             ],
             audio_desktop: vec![EncodedPacket {
@@ -1222,7 +1339,7 @@ mod tests {
                 dts_us: 0,
                 duration_us: 21_333,
                 is_keyframe: true,
-                data: vec![0xDE, 0x04, 0x00, 0x26],
+                data: vec![0xDE, 0x04, 0x00, 0x26].into(),
             }],
             audio_mic: vec![],
             duration_us: 33_334,
@@ -1312,7 +1429,7 @@ mod tests {
             dts_us: 0,
             duration_us: 21_333,
             is_keyframe: true,
-            data: vec![0xDE, 0x04],
+            data: vec![0xDE, 0x04].into(),
         };
         assert_eq!(audio_duration_ticks(&pkt, &cfg), 1024);
     }
@@ -1338,7 +1455,7 @@ mod tests {
                 dts_us: 0,
                 duration_us: 16_667,
                 is_keyframe: true,
-                data: idr,
+                data: idr.into(),
             })
             .unwrap();
         writer.finish().unwrap();
@@ -1379,7 +1496,7 @@ mod tests {
                 dts_us: 0,
                 duration_us: 16_667,
                 is_keyframe: true,
-                data: idr,
+                data: idr.into(),
             })
             .unwrap();
         writer
@@ -1389,7 +1506,7 @@ mod tests {
                 dts_us: 0,
                 duration_us: 21_333,
                 is_keyframe: true,
-                data: vec![0xDE, 0x04, 0x00, 0x26],
+                data: vec![0xDE, 0x04, 0x00, 0x26].into(),
             })
             .unwrap();
         writer
@@ -1399,7 +1516,7 @@ mod tests {
                 dts_us: 0,
                 duration_us: 21_333,
                 is_keyframe: true,
-                data: vec![0xDE, 0x04, 0x00, 0x27],
+                data: vec![0xDE, 0x04, 0x00, 0x27].into(),
             })
             .unwrap();
         writer.finish().unwrap();
@@ -1420,5 +1537,117 @@ mod tests {
         // Expect 3 traf boxes inside moof (video + desktop audio + mic audio).
         let traf_count = moof_slice.windows(4).filter(|w| w == b"traf").count();
         assert_eq!(traf_count, 3);
+    }
+
+    fn frame(pts_us: u64, key: bool) -> EncodedPacket {
+        EncodedPacket {
+            track: TrackKind::Video,
+            pts_us,
+            dts_us: pts_us,
+            duration_us: 16_667,
+            is_keyframe: key,
+            data: if key {
+                sample_h264_idr_16x16().into()
+            } else {
+                vec![0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33].into()
+            },
+        }
+    }
+
+    fn aac(pts_us: u64) -> EncodedPacket {
+        EncodedPacket {
+            track: TrackKind::AudioDesktop,
+            pts_us,
+            dts_us: pts_us,
+            duration_us: 21_333,
+            is_keyframe: true,
+            data: vec![0xDE, 0x04, 0x00, 0x26].into(),
+        }
+    }
+
+    fn h264_16x16() -> VideoTrackConfig {
+        VideoTrackConfig {
+            codec: VideoCodec::H264,
+            width: 16,
+            height: 16,
+            fps: 60,
+            color: VideoColor::Unspecified,
+        }
+    }
+
+    fn box_payloads<'a>(bytes: &'a [u8], fourcc: &[u8; 4]) -> Vec<&'a [u8]> {
+        bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| w == fourcc)
+            .map(|(at, _)| {
+                let len = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap()) as usize;
+                &bytes[at + 4..at - 4 + len]
+            })
+            .collect()
+    }
+
+    fn be32(b: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn steady_60fps_timestamps_give_constant_durations() {
+        let pts: Vec<u64> = (0..600u64)
+            .map(|i| i * 16_666_666 / 1_000_000)
+            .map(|ms| ms * 1000)
+            .collect();
+        assert!(video_timing(&pts, 10_000_000).iter().all(|t| t.1 == 0));
+        let pts: Vec<u64> = (0..600u64).map(|i| i * 16_666_666 / 1_000).collect();
+        let timing = video_timing(&pts, 10_000_000);
+        assert!(timing.iter().all(|&(d, _)| (1_499..=1_501).contains(&d)));
+    }
+
+    #[test]
+    fn reordered_frames_keep_their_presentation_times() {
+        let pts = [0u64, 50_000, 16_667, 33_333, 66_667];
+        let timing = video_timing(&pts, 83_333);
+        let mut dts = 0i64;
+        for (i, (duration, offset)) in timing.iter().enumerate() {
+            assert_eq!(dts + i64::from(*offset), us_to_ticks(pts[i], 90_000) as i64);
+            dts += i64::from(*duration);
+        }
+        assert_eq!(dts, 7_500);
+    }
+
+    #[test]
+    fn recording_keeps_real_time_across_a_dropped_frame_gap() {
+        let mut buf = Vec::new();
+        let mut writer = FragmentedMp4Writer::with_audio(
+            &mut buf,
+            h264_16x16(),
+            vec![(TrackKind::AudioDesktop, AudioTrackConfig::default())],
+        );
+        let origin = 500_000u64;
+        writer.write_audio_packet(&aac(origin - 21_333)).unwrap();
+        writer
+            .write_video_packet(&frame(origin - 16_667, false))
+            .unwrap();
+        for pts in [0, 16_667, 100_000] {
+            writer
+                .write_video_packet(&frame(origin + pts, pts == 0))
+                .unwrap();
+        }
+        writer.write_audio_packet(&aac(origin + 10_000)).unwrap();
+        writer
+            .write_video_packet(&frame(origin + 116_667, true))
+            .unwrap();
+        writer.finish().unwrap();
+
+        let truns = box_payloads(&buf, b"trun");
+        assert_eq!(be32(truns[0], 4), 3);
+        let durations: Vec<u32> = (0..3).map(|i| be32(truns[0], 12 + i * 12)).collect();
+        assert_eq!(durations, vec![1_500, 7_500, 1_500]);
+
+        let tfdts: Vec<u32> = box_payloads(&buf, b"tfdt")
+            .iter()
+            .map(|b| be32(b, 8))
+            .collect();
+        assert_eq!(tfdts, vec![0, 480, 10_500]);
     }
 }

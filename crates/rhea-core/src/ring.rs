@@ -1,6 +1,7 @@
 //! Strictly bounded compressed GOP ring buffer for instant replay.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -16,7 +17,7 @@ pub struct EncodedPacket {
     pub dts_us: u64,
     pub duration_us: u32,
     pub is_keyframe: bool,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,7 +262,7 @@ mod tests {
             dts_us: pts_ms * 1000,
             duration_us: 16_667,
             is_keyframe: key,
-            data: vec![0xAA; size],
+            data: vec![0xAA; size].into(),
         }
     }
 
@@ -272,7 +273,7 @@ mod tests {
             dts_us: pts_ms * 1000,
             duration_us: 21_333,
             is_keyframe: true,
-            data: vec![0x55; size],
+            data: vec![0x55; size].into(),
         }
     }
 

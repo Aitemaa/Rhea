@@ -1,8 +1,11 @@
 //! Windows 10/11 multi-GPU hardware probe and zero-copy DXGI + D3D11 + Media Foundation MFT pipeline
 //! supporting NVIDIA (NVENC), AMD (VCN/AMF), and Intel Arc / QuickSync (QSV).
 
+use std::collections::VecDeque;
 use std::ptr;
 use std::time::{Duration, Instant};
+
+use crate::pacing::{FrameClock, SlotChoice, SlotTracker};
 
 use rhea_core::{
     DisplayInfo, EncodeBackend, EncodedPacket, GpuAdapter, GpuVendor, HardwareEncoderInfo,
@@ -38,27 +41,27 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-    IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-    MFNominalRange_16_235, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
-    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_8,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
+    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
+    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
@@ -68,10 +71,13 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HRESULT, Interface};
 
 const NV12_POOL_LEN: usize = 4;
+const NV12_POOL_MAX: usize = 12;
+const MAX_PENDING_FRAMES: usize = 30;
+const ENCODER_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+const ENCODER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const FIRST_FRAME_WAIT_MS: u32 = 33;
 const MAX_CONSECUTIVE_DUPL_FAILURES: u32 = 20;
-const MAX_CONSECUTIVE_NEED_INPUT_TIMEOUTS: u32 = 50;
 const MAX_PTS_JUMP_100NS: i64 = 50_000_000; // 5 seconds
-const MAX_FRAMES_BEHIND: u32 = 2;
 const QUALITY_PRESET_MAX_PIXEL_RATE: u64 = 2560 * 1440 * 60;
 
 /// Categorized capture/encode step failure so the worker can back off on transient
@@ -364,6 +370,17 @@ struct ActivatedMft {
     friendly_name: String,
     vendor: GpuVendor,
     cached_headers: Vec<u8>,
+    tuning: String,
+}
+
+#[derive(Debug, Default)]
+pub struct CaptureHealth {
+    pub new_frames: u64,
+    pub repeated_frames: u64,
+    pub dropped_frames: u64,
+    pub max_backlog: usize,
+    pub max_late_us: u64,
+    pub reordered_outputs: u64,
 }
 
 /// Zero-copy Windows capture + hardware encode session:
@@ -377,7 +394,7 @@ pub struct WindowsCaptureSession {
     video_context: ID3D11VideoContext,
     video_enum: ID3D11VideoProcessorEnumerator,
     video_proc: ID3D11VideoProcessor,
-    nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    nv12_ring: Vec<Nv12Surface>,
     staging_nv12: Option<ID3D11Texture2D>,
     _dxgi_mgr: IMFDXGIDeviceManager,
     mft: IMFTransform,
@@ -395,14 +412,19 @@ pub struct WindowsCaptureSession {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub settings: String,
     session_start: Instant,
     last_pts_100ns: i64,
-    frame_index: u64,
+    last_output_pts_100ns: i64,
     last_slot: Option<usize>,
-    next_due: Instant,
+    clock: FrameClock,
+    slots: SlotTracker,
+    pending: VecDeque<(usize, i64)>,
+    last_encoder_progress: Instant,
+    ready_packets: Vec<EncodedPacket>,
     skipped_frames: u64,
+    health: CaptureHealth,
     consecutive_dupl_failures: u32,
-    consecutive_need_input_timeouts: u32,
     _timer_resolution: TimerResolutionGuard,
     // IMPORTANT: Keep last so all COM/MF/D3D11 interfaces drop before `MFShutdown`/`CoUninitialize`.
     _mf_com_guard: MfComGuard,
@@ -462,6 +484,8 @@ impl WindowsCaptureSession {
             }
         }
 
+        let gpu_priority = crate::win_sched::raise_gpu_priority(&device);
+
         // SAFETY: creating DXGI desktop duplication session (zero DLL injection).
         let dupl = unsafe { output1.DuplicateOutput(&device) }
             .map_err(|e| format!("DXGI DuplicateOutput failed: {e}"))?;
@@ -490,8 +514,9 @@ impl WindowsCaptureSession {
             .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
         set_video_processor_bt709(&video_context, &video_proc);
 
-        // Allocate a small pool of NV12 VRAM surfaces so async hardware encoding never races with blits.
-        let nv12_ring = create_nv12_pool(&device, &video_device, &video_enum, out_w, out_h)?;
+        let nv12_ring = (0..NV12_POOL_LEN)
+            .map(|_| create_nv12_surface(&device, &video_device, &video_enum, out_w, out_h))
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Bind D3D11 device into IMFDXGIDeviceManager for zero-copy hardware encoding.
         let mut reset_token = 0u32;
@@ -549,14 +574,19 @@ impl WindowsCaptureSession {
             width: out_w,
             height: out_h,
             fps,
+            settings: format!("{gpu_priority} {}", activated.tuning),
             session_start,
             last_pts_100ns: -1,
-            frame_index: 0,
+            last_output_pts_100ns: -1,
             last_slot: None,
-            next_due: Instant::now(),
+            clock: FrameClock::new(fps, Instant::now()),
+            slots: SlotTracker::new(NV12_POOL_LEN, NV12_POOL_MAX),
+            pending: VecDeque::new(),
+            last_encoder_progress: Instant::now(),
+            ready_packets: Vec::new(),
             skipped_frames: 0,
+            health: CaptureHealth::default(),
             consecutive_dupl_failures: 0,
-            consecutive_need_input_timeouts: 0,
             _timer_resolution: TimerResolutionGuard::new(),
             _mf_com_guard: mf_com_guard,
         })
@@ -597,109 +627,198 @@ impl WindowsCaptureSession {
         }
     }
 
-    /// Acquires the latest screen texture, converts `BGRA -> NV12` on GPU, feeds the Hardware MFT
-    /// (handling both async event-driven and sync MFTs), and drains any produced encoded packets.
-    pub fn step(&mut self, timeout_ms: u32) -> Result<Vec<EncodedPacket>, CaptureStepError> {
-        let mut packets = Vec::new();
-        self.poll_async_events();
-        self.drain_ready_outputs(&mut packets)
-            .map_err(CaptureStepError::NeedsRebuild)?;
-
+    /// Runs one output frame: waits for its deadline while feeding the encoder, grabs the newest
+    /// desktop image once, and queues it. Encoded packets are collected with [`Self::take_packets`].
+    pub fn step(&mut self) -> Result<(), CaptureStepError> {
+        self.wait_until_due()?;
         if self.dupl.is_none() {
             self.reacquire_duplication()?;
         }
 
-        let frame_period = Duration::from_nanos(1_000_000_000 / self.fps.max(1) as u64);
-        let until_due = self.next_due.saturating_duration_since(Instant::now());
-        let wait_ms = timeout_ms.min(until_due.as_micros().div_ceil(1000) as u32);
-
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource: Option<IDXGIResource> = None;
-        let Some(dupl) = self.dupl.as_ref() else {
-            return Err(CaptureStepError::Transient(
-                "DXGI duplication unavailable".into(),
-            ));
+        let first_frame = self.last_slot.is_none();
+        if !first_frame {
+            let late = Instant::now().saturating_duration_since(self.clock.due());
+            self.health.max_late_us = self.health.max_late_us.max(late.as_micros() as u64);
+        }
+        let slot = self.next_capture_slot()?;
+        let captured = match slot {
+            Some(slot) => self.capture_into(slot)?,
+            None => false,
         };
-        // SAFETY: acquiring next desktop duplication frame with timeout.
-        let hr = unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut resource) };
-
-        match hr {
-            Ok(()) => {
-                self.consecutive_dupl_failures = 0;
-                let slot = (self.frame_index as usize) % self.nv12_ring.len();
-                let should_blit = self.last_slot.is_none() || info.LastPresentTime != 0;
-                let res_result = if should_blit {
-                    self.blit_dxgi_resource_to_slot(resource, slot)
-                } else {
-                    Ok(())
-                };
-                // SAFETY: always release DXGI frame even on error.
-                if let Some(dupl) = self.dupl.as_ref() {
-                    let _ = unsafe { dupl.ReleaseFrame() };
-                }
-                if let Err(err) = res_result {
-                    self.check_device_alive(&err)?;
-                    return Err(CaptureStepError::NeedsRebuild(err));
-                }
-                if should_blit {
-                    self.last_slot = Some(slot);
-                }
-            }
-            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
-            Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
-                // Fullscreen transition / UAC / display mode change: drop old duplication first
-                // and back off if re-acquisition fails instead of tight-spinning the driver.
-                self.reacquire_duplication()?;
-                return Ok(packets);
-            }
-            Err(err) => {
-                self.check_device_alive("AcquireNextFrame")?;
-                let msg = format!("AcquireNextFrame: {err}");
-                if is_fatal_dxgi_code(err.code()) {
-                    return Err(CaptureStepError::NeedsRebuild(msg));
-                }
-                return Err(CaptureStepError::Transient(msg));
-            }
+        if captured {
+            self.last_slot = slot;
+            self.health.new_frames += 1;
+        }
+        let Some(current) = self.last_slot else {
+            return Ok(());
+        };
+        if first_frame {
+            self.clock.restart(Instant::now());
         }
 
-        let now = Instant::now();
-        if self.frame_index == 0 {
-            self.next_due = now;
+        if slot.is_none() || self.pending.len() >= MAX_PENDING_FRAMES {
+            self.skipped_frames += 1;
+        } else {
+            if !captured {
+                self.health.repeated_frames += 1;
+            }
+            self.enqueue(current);
         }
-        let slot_to_submit = self.last_slot.filter(|_| now >= self.next_due);
+        self.pump_encoder()?;
+        self.skipped_frames += self.clock.advance(Instant::now());
+        Ok(())
+    }
 
-        if let Some(slot) = slot_to_submit {
-            let can_submit = if self.event_gen.is_some() {
-                self.wait_for_need_input(&mut packets, Duration::from_millis(40))
-                    .map_err(CaptureStepError::NeedsRebuild)?
+    pub fn take_packets(&mut self) -> Vec<EncodedPacket> {
+        std::mem::take(&mut self.ready_packets)
+    }
+
+    pub fn take_health(&mut self) -> CaptureHealth {
+        std::mem::take(&mut self.health)
+    }
+
+    pub fn surface_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn wait_until_due(&mut self) -> Result<(), CaptureStepError> {
+        loop {
+            self.pump_encoder()?;
+            let left = self.clock.due().saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let nap = if self.pending.is_empty() {
+                left
             } else {
-                true
+                left.min(ENCODER_POLL_INTERVAL)
             };
+            std::thread::sleep(nap);
+        }
+    }
 
-            if can_submit {
-                self.consecutive_need_input_timeouts = 0;
-                let pts_100ns = (self
-                    .next_due
-                    .saturating_duration_since(self.session_start)
-                    .as_nanos()
-                    / 100) as i64;
-                self.submit_slot(slot, pts_100ns)?;
-                self.advance_schedule(frame_period);
-            } else {
-                self.consecutive_need_input_timeouts =
-                    self.consecutive_need_input_timeouts.saturating_add(1);
-                if self.consecutive_need_input_timeouts >= MAX_CONSECUTIVE_NEED_INPUT_TIMEOUTS {
-                    return Err(CaptureStepError::NeedsRebuild(
-                        "Hardware encoder stopped requesting input frames".into(),
-                    ));
+    /// Picks a surface the encoder is not using; `None` means the encoder is too far behind.
+    fn next_capture_slot(&mut self) -> Result<Option<usize>, CaptureStepError> {
+        match self.slots.choose() {
+            SlotChoice::Free(slot) => Ok(Some(slot)),
+            SlotChoice::Grow(slot) => {
+                let surface = create_nv12_surface(
+                    &self.device,
+                    &self.video_device,
+                    &self.video_enum,
+                    self.width,
+                    self.height,
+                )
+                .map_err(CaptureStepError::NeedsRebuild)?;
+                self.nv12_ring.push(surface);
+                self.slots.grown();
+                Ok(Some(slot))
+            }
+            SlotChoice::Exhausted if self.pending.is_empty() => Ok(self.slots.release_oldest()),
+            SlotChoice::Exhausted => Ok(None),
+        }
+    }
+
+    /// Converts the newest desktop image into `slot`; returns `false` if nothing new was shown.
+    fn capture_into(&mut self, slot: usize) -> Result<bool, CaptureStepError> {
+        let first_frame = self.last_slot.is_none();
+        let budget = if first_frame {
+            Duration::from_millis(u64::from(FIRST_FRAME_WAIT_MS))
+        } else {
+            self.clock.period() / 4
+        };
+        let deadline = Instant::now() + budget;
+        loop {
+            let wait_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            let Some(dupl) = self.dupl.clone() else {
+                return Err(CaptureStepError::Transient(
+                    "DXGI duplication unavailable".into(),
+                ));
+            };
+            // SAFETY: acquiring next desktop duplication frame with timeout.
+            match unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut resource) } {
+                Ok(()) => {
+                    self.consecutive_dupl_failures = 0;
+                    let has_image = first_frame || info.LastPresentTime != 0;
+                    let blit = if has_image {
+                        self.blit_dxgi_resource_to_slot(resource, slot)
+                    } else {
+                        Ok(())
+                    };
+                    // SAFETY: always release DXGI frame even on error.
+                    let _ = unsafe { dupl.ReleaseFrame() };
+                    if let Err(err) = blit {
+                        self.check_device_alive(&err)?;
+                        return Err(CaptureStepError::NeedsRebuild(err));
+                    }
+                    if has_image {
+                        return Ok(true);
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(false);
+                    }
+                }
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
+                Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
+                    drop(dupl);
+                    // Fullscreen transition / UAC / display mode change: drop old duplication first
+                    // and back off if re-acquisition fails instead of tight-spinning the driver.
+                    self.reacquire_duplication()?;
+                    return Ok(false);
+                }
+                Err(err) => {
+                    self.check_device_alive("AcquireNextFrame")?;
+                    let msg = format!("AcquireNextFrame: {err}");
+                    if is_fatal_dxgi_code(err.code()) {
+                        return Err(CaptureStepError::NeedsRebuild(msg));
+                    }
+                    return Err(CaptureStepError::Transient(msg));
                 }
             }
         }
+    }
 
-        self.poll_async_events();
-        self.drain_ready_outputs(&mut packets)
-            .map_err(CaptureStepError::NeedsRebuild)?;
-        Ok(packets)
+    fn enqueue(&mut self, slot: usize) {
+        let pts_100ns = (self
+            .clock
+            .due()
+            .saturating_duration_since(self.session_start)
+            .as_nanos()
+            / 100) as i64;
+        if self.pending.is_empty() {
+            self.last_encoder_progress = Instant::now();
+        }
+        self.pending.push_back((slot, pts_100ns));
+        self.slots.mark_busy(slot, pts_100ns);
+        self.health.max_backlog = self.health.max_backlog.max(self.pending.len());
+    }
+
+    /// Hands queued frames to the encoder as fast as it accepts them, without ever blocking.
+    fn pump_encoder(&mut self) -> Result<(), CaptureStepError> {
+        loop {
+            self.poll_async_events();
+            self.drain_ready_outputs()
+                .map_err(CaptureStepError::NeedsRebuild)?;
+            let Some(&(slot, pts_100ns)) = self.pending.front() else {
+                return Ok(());
+            };
+            let encoder_ready = self.event_gen.is_none() || self.need_input_tokens > 0;
+            if !encoder_ready || !self.submit_slot(slot, pts_100ns)? {
+                break;
+            }
+            self.pending.pop_front();
+            self.last_encoder_progress = Instant::now();
+        }
+        if self.last_encoder_progress.elapsed() > ENCODER_STALL_TIMEOUT {
+            return Err(CaptureStepError::NeedsRebuild(
+                "Hardware encoder stopped requesting input frames".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn blit_dxgi_resource_to_slot(
@@ -758,23 +877,14 @@ impl WindowsCaptureSession {
         Ok(())
     }
 
-    /// Moves the deadline forward by exactly one frame so output stays constant-rate regardless
-    /// of the monitor refresh rate; skips ahead when the encoder has fallen too far behind.
-    fn advance_schedule(&mut self, frame_period: Duration) {
-        self.next_due += frame_period;
-        let behind = Instant::now().saturating_duration_since(self.next_due);
-        if behind > frame_period * MAX_FRAMES_BEHIND {
-            let skip = (behind.as_nanos() / frame_period.as_nanos()) as u32;
-            self.next_due += frame_period * skip;
-            self.skipped_frames += u64::from(skip);
-        }
-    }
-
     pub fn take_skipped_frames(&mut self) -> u64 {
-        std::mem::take(&mut self.skipped_frames)
+        let skipped = std::mem::take(&mut self.skipped_frames);
+        self.health.dropped_frames += skipped;
+        skipped
     }
 
-    fn submit_slot(&mut self, slot: usize, due_pts_100ns: i64) -> Result<(), CaptureStepError> {
+    /// Returns `false` when the encoder is momentarily full and the frame must be retried.
+    fn submit_slot(&mut self, slot: usize, due_pts_100ns: i64) -> Result<bool, CaptureStepError> {
         let frame_dur_100ns = 10_000_000i64 / self.fps.max(1) as i64;
         let now_100ns = (self.session_start.elapsed().as_nanos() / 100) as i64;
         if self.last_pts_100ns >= 0
@@ -824,13 +934,12 @@ impl WindowsCaptureSession {
         match hr {
             Ok(()) => {
                 self.last_pts_100ns = pts_100ns;
-                self.frame_index += 1;
                 if self.event_gen.is_some() {
                     self.need_input_tokens = self.need_input_tokens.saturating_sub(1);
                 }
-                Ok(())
+                Ok(true)
             }
-            Err(err) if err.code() == MF_E_NOTACCEPTING => Ok(()),
+            Err(err) if err.code() == MF_E_NOTACCEPTING => Ok(false),
             Err(err) => {
                 self.check_device_alive("MFT ProcessInput")?;
                 Err(CaptureStepError::NeedsRebuild(format!(
@@ -916,37 +1025,18 @@ impl WindowsCaptureSession {
         }
     }
 
-    fn wait_for_need_input(
-        &mut self,
-        packets: &mut Vec<EncodedPacket>,
-        max_wait: Duration,
-    ) -> Result<bool, String> {
-        let start = Instant::now();
-        loop {
-            self.poll_async_events();
-            self.drain_ready_outputs(packets)?;
-            if self.need_input_tokens > 0 {
-                return Ok(true);
-            }
-            if start.elapsed() >= max_wait {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    fn drain_ready_outputs(&mut self, packets: &mut Vec<EncodedPacket>) -> Result<(), String> {
+    fn drain_ready_outputs(&mut self) -> Result<(), String> {
         if self.event_gen.is_some() {
             while self.have_output_tokens > 0 {
                 self.have_output_tokens -= 1;
                 if let Some(pkt) = self.process_one_output()? {
-                    packets.push(pkt);
+                    self.ready_packets.push(pkt);
                 }
                 self.poll_async_events();
             }
         } else {
             while let Some(pkt) = self.process_one_output()? {
-                packets.push(pkt);
+                self.ready_packets.push(pkt);
             }
         }
         Ok(())
@@ -1062,7 +1152,13 @@ impl WindowsCaptureSession {
         }
 
         // SAFETY: reading sample timestamp metadata.
-        let pts_us = (unsafe { sample.GetSampleTime() }.unwrap_or(0).max(0) / 10) as u64;
+        let pts_100ns = unsafe { sample.GetSampleTime() }.unwrap_or(0).max(0);
+        self.slots.complete(pts_100ns);
+        if pts_100ns < self.last_output_pts_100ns {
+            self.health.reordered_outputs += 1;
+        }
+        self.last_output_pts_100ns = pts_100ns;
+        let pts_us = (pts_100ns / 10) as u64;
         let dur_us = (unsafe { sample.GetSampleDuration() }
             .unwrap_or(10_000_000 / self.fps.max(1) as i64)
             .max(10)
@@ -1074,7 +1170,7 @@ impl WindowsCaptureSession {
             dts_us: pts_us,
             duration_us: dur_us,
             is_keyframe: is_key,
-            data: bytes,
+            data: bytes.into(),
         }))
     }
 }
@@ -1093,62 +1189,58 @@ impl Drop for WindowsCaptureSession {
     }
 }
 
-fn create_nv12_pool(
+type Nv12Surface = (ID3D11Texture2D, ID3D11VideoProcessorOutputView);
+
+fn create_nv12_surface(
     device: &ID3D11Device,
     video_device: &ID3D11VideoDevice,
     video_enum: &ID3D11VideoProcessorEnumerator,
     width: u32,
     height: u32,
-) -> Result<Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>, String> {
-    let mut pool = Vec::with_capacity(NV12_POOL_LEN);
+) -> Result<Nv12Surface, String> {
     let pov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
         ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
         Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
             Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
         },
     };
-
-    for _ in 0..NV12_POOL_LEN {
-        let mut nv12_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
-            ..Default::default()
-        };
-        let mut nv12_tex: Option<ID3D11Texture2D> = None;
-        // SAFETY: allocating NV12 surface in GPU VRAM; fall back to `RENDER_TARGET` alone if
-        // the GPU driver rejects `D3D11_BIND_VIDEO_ENCODER` combined with `RENDER_TARGET`.
-        if unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex)) }.is_err() {
-            nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-            unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex)) }
-                .map_err(|e| format!("CreateTexture2D(NV12): {e}"))?;
-        }
-        let nv12_tex = nv12_tex.ok_or_else(|| "NV12 texture missing".to_string())?;
-
-        let mut nv12_out_view: Option<ID3D11VideoProcessorOutputView> = None;
-        // SAFETY: binding NV12 texture as video processor output view.
-        unsafe {
-            video_device.CreateVideoProcessorOutputView(
-                &nv12_tex,
-                video_enum,
-                &pov_desc,
-                Some(&mut nv12_out_view),
-            )
-        }
-        .map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
-        let nv12_out_view = nv12_out_view.ok_or_else(|| "NV12 output view missing".to_string())?;
-        pool.push((nv12_tex, nv12_out_view));
+    let mut nv12_desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+        ..Default::default()
+    };
+    let mut nv12_tex: Option<ID3D11Texture2D> = None;
+    // SAFETY: allocating NV12 surface in GPU VRAM; fall back to `RENDER_TARGET` alone if
+    // the GPU driver rejects `D3D11_BIND_VIDEO_ENCODER` combined with `RENDER_TARGET`.
+    if unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex)) }.is_err() {
+        nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex)) }
+            .map_err(|e| format!("CreateTexture2D(NV12): {e}"))?;
     }
+    let nv12_tex = nv12_tex.ok_or_else(|| "NV12 texture missing".to_string())?;
 
-    Ok(pool)
+    let mut nv12_out_view: Option<ID3D11VideoProcessorOutputView> = None;
+    // SAFETY: binding NV12 texture as video processor output view.
+    unsafe {
+        video_device.CreateVideoProcessorOutputView(
+            &nv12_tex,
+            video_enum,
+            &pov_desc,
+            Some(&mut nv12_out_view),
+        )
+    }
+    .map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
+    let nv12_out_view = nv12_out_view.ok_or_else(|| "NV12 output view missing".to_string())?;
+    Ok((nv12_tex, nv12_out_view))
 }
 
 fn create_nv12_staging(
@@ -1455,7 +1547,9 @@ fn configure_single_mft(
         false
     };
 
-    // 4. Best-effort ICodecAPI tuning: peak-constrained VBR, quality preset, 2-second GOP.
+    // 4. Best-effort ICodecAPI tuning: peak-constrained VBR, quality preset, 2-second GOP,
+    // no B-frames.
+    let mut tuning = String::from("codec_api=unavailable");
     if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
         let bitrate_bps = bitrate_kbps.saturating_mul(1000);
         let pixel_rate = u64::from(width) * u64::from(height) * u64::from(fps);
@@ -1470,15 +1564,30 @@ fn configure_single_mft(
         let gop = VARIANT::from(fps.max(1).saturating_mul(2));
         let mean_br = VARIANT::from(bitrate_bps);
         let max_br = VARIANT::from(bitrate_bps.saturating_add(bitrate_bps / 2));
+        let b_frames = VARIANT::from(0u32);
+        let rejected: Vec<&str> = [
+            ("low_latency", &CODECAPI_AVLowLatencyMode, &low_lat),
+            (
+                "rate_control",
+                &CODECAPI_AVEncCommonRateControlMode,
+                &rc_mode,
+            ),
+            ("quality", &CODECAPI_AVEncCommonQualityVsSpeed, &quality),
+            ("gop", &CODECAPI_AVEncMPVGOPSize, &gop),
+            (
+                "b_frames",
+                &CODECAPI_AVEncMPVDefaultBPictureCount,
+                &b_frames,
+            ),
+            ("mean_bitrate", &CODECAPI_AVEncCommonMeanBitRate, &mean_br),
+            ("max_bitrate", &CODECAPI_AVEncCommonMaxBitRate, &max_br),
+        ]
+        .into_iter()
         // SAFETY: passing valid `VARIANT` values to optional `ICodecAPI` properties.
-        unsafe {
-            let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &quality);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
-        }
+        .filter(|(_, key, value)| unsafe { codec_api.SetValue(*key, *value) }.is_err())
+        .map(|(name, _, _)| name)
+        .collect();
+        tuning = format!("codec_api_rejected=[{}]", rejected.join(","));
     }
 
     // 5. Configure Output Media Type (H.264 / HEVC / AV1).
@@ -1519,6 +1628,7 @@ fn configure_single_mft(
         friendly_name,
         vendor,
         cached_headers,
+        tuning,
     })
 }
 

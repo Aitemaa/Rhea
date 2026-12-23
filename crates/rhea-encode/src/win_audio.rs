@@ -1,14 +1,14 @@
 //! Pure-Rust Windows WASAPI audio device enumeration, desktop loopback + microphone capture,
 //! 48 kHz stereo resampling/mixing, and Media Foundation AAC-LC encoding.
 
-use std::collections::VecDeque;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::audio_fifo::{AudioFifo, CUSHION_FRAMES};
 use crate::audio_gain::{AudioGainState, ramp_gain, soft_limit_f32_to_i16};
 use rhea_core::{AudioDeviceInfo, AudioDeviceKind, AudioMixMode, EncodedPacket, TrackKind};
 use rhea_mux::{AudioCodec, AudioTrackConfig};
@@ -40,7 +40,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, w};
 
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
@@ -48,7 +48,7 @@ const AAC_FRAME_SAMPLES: usize = 1024;
 const AAC_FRAME_DURATION_US: u32 = 21_333; // 1024 / 48000 s
 const AAC_FRAME_DURATION_100NS: i64 = 213_333;
 const AAC_BITRATE_BYTES_PER_SEC: u32 = 24_000; // 192 kbps stereo AAC-LC
-const MAX_FIFO_FRAMES: usize = 12_000; // ~250 ms drift cap
+const WASAPI_BUFFER_100NS: i64 = 5_000_000;
 
 /// Enumerates active Windows WASAPI render (desktop output) and capture (microphone) endpoints.
 pub fn enumerate_windows_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
@@ -162,6 +162,7 @@ pub struct WindowsAudioSession {
     pub active_tracks: Vec<TrackKind>,
     pub warning: Option<String>,
     rx: Receiver<EncodedPacket>,
+    underruns: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -178,9 +179,11 @@ impl WindowsAudioSession {
         let (init_tx, init_rx) = mpsc::channel::<AudioInitResult>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let underruns = Arc::new(AtomicU64::new(0));
+        let underruns_bg = Arc::clone(&underruns);
 
         let worker = thread::spawn(move || {
-            audio_worker_thread(cfg, session_start, pkt_tx, init_tx, stop_bg);
+            audio_worker_thread(cfg, session_start, pkt_tx, init_tx, stop_bg, underruns_bg);
         });
 
         match init_rx.recv_timeout(Duration::from_secs(5)) {
@@ -189,6 +192,7 @@ impl WindowsAudioSession {
                 active_tracks,
                 warning,
                 rx: pkt_rx,
+                underruns,
                 stop,
                 worker: Some(worker),
             }),
@@ -203,6 +207,10 @@ impl WindowsAudioSession {
                 Err("Timed out initializing Windows WASAPI audio capture".into())
             }
         }
+    }
+
+    pub fn take_underruns(&self) -> u64 {
+        self.underruns.swap(0, Ordering::Relaxed)
     }
 
     pub fn drain_packets(&self, out: &mut Vec<EncodedPacket>) {
@@ -240,7 +248,7 @@ struct WasapiCaptureStream {
     resample_frac: f64,
     prev_frame: (f32, f32),
     has_prev: bool,
-    fifo: VecDeque<(f32, f32)>,
+    fifo: AudioFifo,
 }
 
 impl WasapiCaptureStream {
@@ -268,14 +276,12 @@ impl WasapiCaptureStream {
         } else {
             0
         };
-        // 100 ms buffer in 100-ns units.
-        let buffer_100ns = 1_000_000i64;
         // SAFETY: initializing shared-mode WASAPI client with the device's own mix format.
         let init_res = unsafe {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 stream_flags,
-                buffer_100ns,
+                WASAPI_BUFFER_100NS,
                 0,
                 mix_ptr,
                 None,
@@ -302,7 +308,7 @@ impl WasapiCaptureStream {
             resample_frac: 0.0,
             prev_frame: (0.0, 0.0),
             has_prev: false,
-            fifo: VecDeque::with_capacity(4096),
+            fifo: AudioFifo::default(),
         })
     }
 
@@ -346,17 +352,13 @@ impl WasapiCaptureStream {
             let _ = unsafe { self.capture.ReleaseBuffer(num_frames) };
         }
 
-        // Prevent latency buildup if capture runs slightly faster than wall clock.
-        if self.fifo.len() > MAX_FIFO_FRAMES {
-            let drop_n = self.fifo.len() - MAX_FIFO_FRAMES / 2;
-            self.fifo.drain(..drop_n);
-        }
+        self.fifo.trim_overflow();
     }
 
     fn push_source_silence(&mut self, src_frames: usize) {
         if self.sample_rate == TARGET_SAMPLE_RATE {
             for _ in 0..src_frames {
-                self.fifo.push_back((0.0, 0.0));
+                self.fifo.push((0.0, 0.0));
             }
             self.prev_frame = (0.0, 0.0);
             self.has_prev = true;
@@ -378,7 +380,7 @@ impl WasapiCaptureStream {
             let frame_bytes = &bytes[base..base + self.block_align];
             let stereo = decode_stereo_frame(frame_bytes, ch, self.sample_format);
             if same_rate {
-                self.fifo.push_back(stereo);
+                self.fifo.push(stereo);
                 self.prev_frame = stereo;
                 self.has_prev = true;
             } else {
@@ -392,7 +394,7 @@ impl WasapiCaptureStream {
             self.prev_frame = cur;
             self.has_prev = true;
             self.resample_frac = step;
-            self.fifo.push_back(cur);
+            self.fifo.push(cur);
             return;
         }
         // Each new source sample advances the source timeline by 1.0 unit from `prev_frame` (0.0) to `cur` (1.0).
@@ -400,17 +402,11 @@ impl WasapiCaptureStream {
             let t = self.resample_frac as f32;
             let l = self.prev_frame.0 + (cur.0 - self.prev_frame.0) * t;
             let r = self.prev_frame.1 + (cur.1 - self.prev_frame.1) * t;
-            self.fifo.push_back((l, r));
+            self.fifo.push((l, r));
             self.resample_frac += step;
         }
         self.resample_frac -= 1.0;
         self.prev_frame = cur;
-    }
-
-    fn pop_frame_or_silence(&mut self, out: &mut [(f32, f32); AAC_FRAME_SAMPLES]) {
-        for slot in out.iter_mut() {
-            *slot = self.fifo.pop_front().unwrap_or((0.0, 0.0));
-        }
     }
 }
 
@@ -769,7 +765,7 @@ impl MfAacEncoder {
                             dts_us: sample_pts_us,
                             duration_us: AAC_FRAME_DURATION_US,
                             is_keyframe: true,
-                            data: bytes,
+                            data: bytes.into(),
                         });
                     }
                 }
@@ -880,7 +876,9 @@ fn audio_worker_thread(
     pkt_tx: SyncSender<EncodedPacket>,
     init_tx: Sender<AudioInitResult>,
     stop: Arc<AtomicBool>,
+    underruns: Arc<AtomicU64>,
 ) {
+    let _mmcss = crate::win_sched::MmcssGuard::new(w!("Audio"));
     // SAFETY: initialize COM & MF on audio worker thread.
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.is_ok();
@@ -1039,11 +1037,18 @@ fn audio_worker_thread(
 
         let elapsed_ns = session_start.elapsed().as_nanos();
         let target_frames = ((elapsed_ns * TARGET_SAMPLE_RATE as u128) / 1_000_000_000u128) as u64;
+        let target_frames = target_frames.saturating_sub(CUSHION_FRAMES as u64);
         // If wall-clock jumped ahead (e.g. system pause/sleep), snap forward instead of
         // bursting hours of silence into the encoder and channel.
         let max_lag_frames = (TARGET_SAMPLE_RATE as u64) * 2;
         if target_frames > encoded_frames.saturating_add(max_lag_frames) {
             encoded_frames = target_frames;
+            for s in [desktop_stream.as_mut(), mic_stream.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                s.fifo.reset();
+            }
         }
 
         let mut produced = 0u32;
@@ -1053,12 +1058,12 @@ fn audio_worker_thread(
             produced += 1;
 
             if let Some(s) = desktop_stream.as_mut() {
-                s.pop_frame_or_silence(&mut desk_buf);
+                s.fifo.pop_block(&mut desk_buf);
             } else {
                 desk_buf.fill((0.0, 0.0));
             }
             if let Some(s) = mic_stream.as_mut() {
-                s.pop_frame_or_silence(&mut mic_buf);
+                s.fifo.pop_block(&mut mic_buf);
             } else {
                 mic_buf.fill((0.0, 0.0));
             }
@@ -1143,6 +1148,12 @@ fn audio_worker_thread(
             }
         }
 
+        for s in [desktop_stream.as_mut(), mic_stream.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            underruns.fetch_add(s.fifo.take_underruns(), Ordering::Relaxed);
+        }
         thread::sleep(Duration::from_millis(8));
     }
 

@@ -9,6 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio_gain::AudioGainState;
+#[cfg(windows)]
+use crate::packet_sink::{CaptureLog, RecordingSink};
+#[cfg(windows)]
+use rhea_core::config::default_config_path;
 use rhea_core::{GopRingBuffer, LiveStats, ProbeReport, RecentClip, RecorderMode, RheaConfig};
 use rhea_mux::{
     AudioTrackConfig, FragmentedMp4Writer, VideoColor, VideoTrackConfig, mux_faststart_mp4,
@@ -200,12 +204,13 @@ impl CaptureEngine {
         fs::rename(&tmp_path, &final_path).map_err(|e| format!("finalize clip: {e}"))?;
 
         let elapsed_ms = start.elapsed().as_millis();
+        let recent_clips = scan_recent_clips(&output_dir);
         if let Ok(mut guard) = self.shared.lock() {
             guard.stats.last_status_message = Some(format!(
                 "Saved {filename} ({} in {elapsed_ms} ms)",
                 rhea_core::format_bytes(mp4_bytes.len() as u64)
             ));
-            guard.recent_clips = scan_recent_clips(&output_dir);
+            guard.recent_clips = recent_clips;
         }
 
         Ok(final_path)
@@ -334,6 +339,10 @@ fn run_windows_worker(
     config: RheaConfig,
 ) {
     const MAX_REBUILD_FAILURES: u32 = 10;
+    const LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+    let mmcss = crate::win_sched::MmcssGuard::new(windows::core::w!("Capture"));
+    let unthrottled = crate::win_sched::disable_background_throttling();
 
     let session_start = Instant::now();
     let mut session = match crate::windows_impl::WindowsCaptureSession::start(
@@ -409,7 +418,26 @@ fn run_windows_worker(
         }
     }
 
-    let mut fmp4_writer: Option<FragmentedMp4Writer<BufWriter<File>>> = None;
+    let log = CaptureLog::create(&default_config_path().with_file_name("capture.log"));
+    if let Some(s) = session.as_ref() {
+        log.line(format!(
+            "rhea {} | {} {} {}x{}@{} {}kbps zero_copy={} | mmcss={} unthrottled={unthrottled} {}",
+            env!("CARGO_PKG_VERSION"),
+            s.encoder_name,
+            s.codec.label(),
+            s.width,
+            s.height,
+            s.fps,
+            config.bitrate_kbps,
+            s.zero_copy,
+            mmcss.is_active(),
+            s.settings,
+        ));
+    }
+    let mut log_window_start = Instant::now();
+    let mut log_packets = 0u32;
+
+    let mut recording: Option<RecordingSink> = None;
     let mut fmp4_dims: Option<(u32, u32)> = None;
     let mut rec_start: Option<Instant> = None;
     let mut fps_window_start = Instant::now();
@@ -427,14 +455,19 @@ fn run_windows_worker(
         }
 
         if mode != RecorderMode::Recording
-            && let Some(writer) = fmp4_writer.take()
+            && let Some(sink) = recording.take()
         {
-            let _ = writer.finish();
+            drop(sink);
             fmp4_dims = None;
             rec_start = None;
+            let clips = scan_recent_clips(&config.output_dir);
             if let Ok(mut g) = shared.lock() {
-                g.recent_clips = scan_recent_clips(&g.config.output_dir);
+                g.recent_clips = clips;
             }
+        }
+
+        if let Some(audio) = audio_session.as_ref() {
+            audio.drain_packets(&mut audio_packets);
         }
 
         if session.is_none() {
@@ -450,9 +483,9 @@ fn run_windows_worker(
                     rebuild_failures = 0;
                     let new_dims = (new_s.width, new_s.height);
                     if fmp4_dims.is_some_and(|d| d != new_dims)
-                        && let Some(writer) = fmp4_writer.take()
+                        && let Some(sink) = recording.take()
                     {
-                        let _ = writer.finish();
+                        drop(sink);
                         fmp4_dims = None;
                         rec_start = None;
                     }
@@ -490,13 +523,13 @@ fn run_windows_worker(
             continue;
         };
 
-        if mode == RecorderMode::Recording && fmp4_writer.is_none() {
+        if mode == RecorderMode::Recording && recording.is_none() {
             let _ = fs::create_dir_all(&config.output_dir);
             let path = config
                 .output_dir
                 .join(format!("Rhea_Rec_{}.mp4", timestamp_slug()));
             if let Ok(file) = File::create(&path) {
-                fmp4_writer = Some(FragmentedMp4Writer::with_audio(
+                recording = Some(RecordingSink::spawn(FragmentedMp4Writer::with_audio(
                     BufWriter::new(file),
                     VideoTrackConfig {
                         codec: config.codec,
@@ -506,7 +539,7 @@ fn run_windows_worker(
                         color: CAPTURE_COLOR,
                     },
                     active_audio_tracks.clone(),
-                ));
+                )));
                 fmp4_dims = Some(session_dims);
                 rec_start = Some(Instant::now());
                 if let Ok(mut g) = shared.lock() {
@@ -515,49 +548,62 @@ fn run_windows_worker(
             }
         }
 
-        audio_packets.clear();
-        if let Some(audio) = audio_session.as_ref() {
-            audio.drain_packets(&mut audio_packets);
-        }
+        let step = active_session.step();
+        let packets = active_session.take_packets();
+        let skipped = active_session.take_skipped_frames();
+        fps_frames += packets.len() as u32;
+        log_packets += packets.len() as u32;
 
-        match active_session.step(33) {
-            Ok(packets) => {
-                if !packets.is_empty() {
-                    fps_frames += packets.len() as u32;
-                }
-                let skipped = active_session.take_skipped_frames();
-                if let Ok(mut g) = shared.lock() {
-                    g.stats.dropped_frames += skipped;
-                    for pkt in packets {
-                        if let Some(writer) = fmp4_writer.as_mut() {
-                            let _ = writer.write_video_packet(&pkt);
-                        }
-                        if g.mode == RecorderMode::Armed {
-                            g.ring.push(pkt);
-                        }
-                    }
-                    for apkt in audio_packets.drain(..) {
-                        if let Some(writer) = fmp4_writer.as_mut() {
-                            let _ = writer.write_audio_packet(&apkt);
-                        }
-                        if g.mode == RecorderMode::Armed {
-                            g.ring.push(apkt);
-                        }
-                    }
-                    g.stats.buffer_used_bytes = g.ring.used_bytes();
-                    g.stats.buffer_duration_secs = g.ring.duration_us() as f32 / 1_000_000.0;
-                    if let Some(rs) = rec_start {
-                        g.stats.recording_elapsed_secs = rs.elapsed().as_secs();
-                    }
-                    let elapsed = fps_window_start.elapsed();
-                    if elapsed >= Duration::from_secs(1) {
-                        g.stats.fps = fps_frames as f32 / elapsed.as_secs_f32();
-                        fps_frames = 0;
-                        fps_window_start = Instant::now();
-                    }
+        if let Some(sink) = recording.as_ref() {
+            for pkt in packets.iter().chain(&audio_packets) {
+                sink.write(pkt);
+            }
+        }
+        if let Ok(mut g) = shared.lock() {
+            g.stats.dropped_frames += skipped;
+            if g.mode == RecorderMode::Armed {
+                for pkt in packets.into_iter().chain(audio_packets.drain(..)) {
+                    g.ring.push(pkt);
                 }
             }
+            g.stats.buffer_used_bytes = g.ring.used_bytes();
+            g.stats.buffer_duration_secs = g.ring.duration_us() as f32 / 1_000_000.0;
+            if let Some(rs) = rec_start {
+                g.stats.recording_elapsed_secs = rs.elapsed().as_secs();
+            }
+            let elapsed = fps_window_start.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                g.stats.fps = fps_frames as f32 / elapsed.as_secs_f32();
+                fps_frames = 0;
+                fps_window_start = Instant::now();
+            }
+        }
+        audio_packets.clear();
+
+        let log_elapsed = log_window_start.elapsed();
+        if log_elapsed >= LOG_INTERVAL {
+            let h = active_session.take_health();
+            log.line(format!(
+                "t={}s fps={:.1} new={} repeated={} dropped={} backlog_max={} late_max_ms={:.1} surfaces={} reordered={} audio_gaps={}",
+                session_start.elapsed().as_secs(),
+                log_packets as f32 / log_elapsed.as_secs_f32(),
+                h.new_frames,
+                h.repeated_frames,
+                h.dropped_frames,
+                h.max_backlog,
+                h.max_late_us as f32 / 1000.0,
+                active_session.surface_count(),
+                h.reordered_outputs,
+                audio_session.as_ref().map_or(0, |a| a.take_underruns()),
+            ));
+            log_packets = 0;
+            log_window_start = Instant::now();
+        }
+
+        match step {
+            Ok(()) => {}
             Err(crate::windows_impl::CaptureStepError::Transient(err)) => {
+                log.line(format!("interrupted: {err}"));
                 if let Ok(mut g) = shared.lock() {
                     g.stats.dropped_frames += 1;
                     g.stats.last_status_message = Some(err);
@@ -567,6 +613,7 @@ fn run_windows_worker(
             Err(crate::windows_impl::CaptureStepError::NeedsRebuild(err)) => {
                 // Drop stale D3D11/DXGI/MFT session completely BEFORE allocating a replacement.
                 session = None;
+                log.line(format!("rebuild: {err}"));
                 if let Ok(mut g) = shared.lock() {
                     g.stats.dropped_frames += 1;
                     g.stats.last_status_message = Some(format!("Resetting capture: {err}"));
@@ -577,10 +624,11 @@ fn run_windows_worker(
     }
 
     drop(audio_session);
-    if let Some(writer) = fmp4_writer.take() {
-        let _ = writer.finish();
+    if let Some(sink) = recording.take() {
+        drop(sink);
+        let clips = scan_recent_clips(&config.output_dir);
         if let Ok(mut g) = shared.lock() {
-            g.recent_clips = scan_recent_clips(&g.config.output_dir);
+            g.recent_clips = clips;
         }
     }
 }
@@ -628,7 +676,7 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
                 dts_us: pts_us,
                 duration_us: frame_period.as_micros() as u32,
                 is_keyframe: true,
-                data,
+                data: data.into(),
             };
             frame_idx += 1;
             fps_frames += 1;

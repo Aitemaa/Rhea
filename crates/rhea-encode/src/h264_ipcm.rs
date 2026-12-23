@@ -246,7 +246,7 @@ mod tests {
                 dts_us: 0,
                 duration_us: 33_333,
                 is_keyframe: true,
-                data: pkt,
+                data: pkt.into(),
             }],
             audio_desktop: vec![],
             audio_mic: vec![],
