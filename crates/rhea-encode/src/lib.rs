@@ -1,14 +1,19 @@
 //! Cross-GPU hardware probe & capture/encode engine for NVIDIA, AMD, and Intel Arc.
 
+pub mod audio_fifo;
 pub mod audio_gain;
 pub mod engine;
 pub mod h264_ipcm;
+pub mod pacing;
+pub mod packet_sink;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 
 #[cfg(windows)]
 pub mod win_audio;
+#[cfg(windows)]
+mod win_sched;
 #[cfg(windows)]
 pub mod windows_impl;
 
