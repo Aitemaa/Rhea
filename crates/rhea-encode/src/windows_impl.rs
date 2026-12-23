@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::pacing::{FrameClock, SlotChoice, SlotTracker};
 
+use rhea_core::diag::{self, Stage};
+use rhea_core::health::{CaptureWindow, Finding, StageTimes};
 use rhea_core::{
     DisplayInfo, EncodeBackend, EncodedPacket, GpuAdapter, GpuVendor, HardwareEncoderInfo,
     ProbeReport, ResolutionPreset, TrackKind, VideoCodec,
@@ -373,16 +375,6 @@ struct ActivatedMft {
     tuning: String,
 }
 
-#[derive(Debug, Default)]
-pub struct CaptureHealth {
-    pub new_frames: u64,
-    pub repeated_frames: u64,
-    pub dropped_frames: u64,
-    pub max_backlog: usize,
-    pub max_late_us: u64,
-    pub reordered_outputs: u64,
-}
-
 /// Zero-copy Windows capture + hardware encode session:
 /// `IDXGIOutputDuplication` -> `D3D11VideoProcessor (BGRA->NV12)` -> `Hardware MFT (NVENC/AMF/QSV)`.
 pub struct WindowsCaptureSession {
@@ -423,7 +415,10 @@ pub struct WindowsCaptureSession {
     last_encoder_progress: Instant,
     ready_packets: Vec<EncodedPacket>,
     skipped_frames: u64,
-    health: CaptureHealth,
+    health: CaptureWindow,
+    frame_late_us: u64,
+    frame_stages: StageTimes,
+    repeat_run: u64,
     consecutive_dupl_failures: u32,
     _timer_resolution: TimerResolutionGuard,
     // IMPORTANT: Keep last so all COM/MF/D3D11 interfaces drop before `MFShutdown`/`CoUninitialize`.
@@ -489,6 +484,8 @@ impl WindowsCaptureSession {
         // SAFETY: creating DXGI desktop duplication session (zero DLL injection).
         let dupl = unsafe { output1.DuplicateOutput(&device) }
             .map_err(|e| format!("DXGI DuplicateOutput failed: {e}"))?;
+
+        let display = describe_display(&dupl, &adapter_base, src_w, src_h);
 
         let video_device: ID3D11VideoDevice = device
             .cast()
@@ -574,7 +571,7 @@ impl WindowsCaptureSession {
             width: out_w,
             height: out_h,
             fps,
-            settings: format!("{gpu_priority} {}", activated.tuning),
+            settings: format!("{display} {gpu_priority} {}", activated.tuning),
             session_start,
             last_pts_100ns: -1,
             last_output_pts_100ns: -1,
@@ -585,7 +582,10 @@ impl WindowsCaptureSession {
             last_encoder_progress: Instant::now(),
             ready_packets: Vec::new(),
             skipped_frames: 0,
-            health: CaptureHealth::default(),
+            health: CaptureWindow::default(),
+            frame_late_us: 0,
+            frame_stages: StageTimes::default(),
+            repeat_run: 0,
             consecutive_dupl_failures: 0,
             _timer_resolution: TimerResolutionGuard::new(),
             _mf_com_guard: mf_com_guard,
@@ -630,6 +630,15 @@ impl WindowsCaptureSession {
     /// Runs one output frame: waits for its deadline while feeding the encoder, grabs the newest
     /// desktop image once, and queues it. Encoded packets are collected with [`Self::take_packets`].
     pub fn step(&mut self) -> Result<(), CaptureStepError> {
+        self.frame_late_us = 0;
+        self.frame_stages = StageTimes::default();
+        let result = self.run_step();
+        self.health.max_late_us = self.health.max_late_us.max(self.frame_late_us);
+        self.health.stages = self.health.stages.max(self.frame_stages);
+        result
+    }
+
+    fn run_step(&mut self) -> Result<(), CaptureStepError> {
         self.wait_until_due()?;
         if self.dupl.is_none() {
             self.reacquire_duplication()?;
@@ -638,7 +647,7 @@ impl WindowsCaptureSession {
         let first_frame = self.last_slot.is_none();
         if !first_frame {
             let late = Instant::now().saturating_duration_since(self.clock.due());
-            self.health.max_late_us = self.health.max_late_us.max(late.as_micros() as u64);
+            self.frame_late_us = late.as_micros() as u64;
         }
         let slot = self.next_capture_slot()?;
         let captured = match slot {
@@ -648,6 +657,7 @@ impl WindowsCaptureSession {
         if captured {
             self.last_slot = slot;
             self.health.new_frames += 1;
+            self.repeat_run = 0;
         }
         let Some(current) = self.last_slot else {
             return Ok(());
@@ -661,6 +671,9 @@ impl WindowsCaptureSession {
         } else {
             if !captured {
                 self.health.repeated_frames += 1;
+                self.repeat_run += 1;
+                self.health.longest_repeat_run =
+                    self.health.longest_repeat_run.max(self.repeat_run);
             }
             self.enqueue(current);
         }
@@ -673,12 +686,21 @@ impl WindowsCaptureSession {
         std::mem::take(&mut self.ready_packets)
     }
 
-    pub fn take_health(&mut self) -> CaptureHealth {
-        std::mem::take(&mut self.health)
+    pub fn take_health(&mut self) -> CaptureWindow {
+        CaptureWindow {
+            target_fps: self.fps,
+            surfaces: self.slots.len(),
+            ..std::mem::take(&mut self.health)
+        }
     }
 
-    pub fn surface_count(&self) -> usize {
-        self.slots.len()
+    /// Lateness in microseconds and step timings of the most recent [`Self::step`].
+    pub fn last_frame(&self) -> (u64, StageTimes) {
+        (self.frame_late_us, self.frame_stages)
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
     }
 
     fn wait_until_due(&mut self) -> Result<(), CaptureStepError> {
@@ -693,6 +715,7 @@ impl WindowsCaptureSession {
             } else {
                 left.min(ENCODER_POLL_INTERVAL)
             };
+            diag::enter(Stage::Waiting);
             std::thread::sleep(nap);
         }
     }
@@ -739,16 +762,24 @@ impl WindowsCaptureSession {
                     "DXGI duplication unavailable".into(),
                 ));
             };
+            diag::enter(Stage::Acquiring);
+            let acquire_start = Instant::now();
             // SAFETY: acquiring next desktop duplication frame with timeout.
-            match unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut resource) } {
+            let acquired = unsafe { dupl.AcquireNextFrame(wait_ms, &mut info, &mut resource) };
+            self.frame_stages.acquire_us += acquire_start.elapsed().as_micros() as u64;
+            match acquired {
                 Ok(()) => {
+                    self.health.screen_updates += u64::from(info.AccumulatedFrames);
                     self.consecutive_dupl_failures = 0;
                     let has_image = first_frame || info.LastPresentTime != 0;
+                    diag::enter(Stage::Converting);
+                    let convert_start = Instant::now();
                     let blit = if has_image {
                         self.blit_dxgi_resource_to_slot(resource, slot)
                     } else {
                         Ok(())
                     };
+                    self.frame_stages.convert_us += convert_start.elapsed().as_micros() as u64;
                     // SAFETY: always release DXGI frame even on error.
                     let _ = unsafe { dupl.ReleaseFrame() };
                     if let Err(err) = blit {
@@ -765,6 +796,10 @@ impl WindowsCaptureSession {
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
                 Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                     drop(dupl);
+                    diag::log(format!(
+                        "display mode or fullscreen changed, reconnecting {}",
+                        Finding::CaptureInterrupted.tag()
+                    ));
                     // Fullscreen transition / UAC / display mode change: drop old duplication first
                     // and back off if re-acquisition fails instead of tight-spinning the driver.
                     self.reacquire_duplication()?;
@@ -799,6 +834,17 @@ impl WindowsCaptureSession {
 
     /// Hands queued frames to the encoder as fast as it accepts them, without ever blocking.
     fn pump_encoder(&mut self) -> Result<(), CaptureStepError> {
+        diag::enter(Stage::Encoding);
+        let start = Instant::now();
+        let result = self.feed_encoder();
+        self.frame_stages.encoder_us = self
+            .frame_stages
+            .encoder_us
+            .max(start.elapsed().as_micros() as u64);
+        result
+    }
+
+    fn feed_encoder(&mut self) -> Result<(), CaptureStepError> {
         loop {
             self.poll_async_events();
             self.drain_ready_outputs()
@@ -1154,6 +1200,9 @@ impl WindowsCaptureSession {
         // SAFETY: reading sample timestamp metadata.
         let pts_100ns = unsafe { sample.GetSampleTime() }.unwrap_or(0).max(0);
         self.slots.complete(pts_100ns);
+        let latency_us =
+            (self.session_start.elapsed().as_micros() as u64).saturating_sub(pts_100ns as u64 / 10);
+        self.health.max_latency_us = self.health.max_latency_us.max(latency_us);
         if pts_100ns < self.last_output_pts_100ns {
             self.health.reordered_outputs += 1;
         }
@@ -1187,6 +1236,23 @@ impl Drop for WindowsCaptureSession {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
     }
+}
+
+fn describe_display(
+    dupl: &IDXGIOutputDuplication,
+    adapter: &IDXGIAdapter,
+    width: u32,
+    height: u32,
+) -> String {
+    // SAFETY: reading the description of a live duplication object.
+    let desc = unsafe { dupl.GetDesc() };
+    let rate = desc.ModeDesc.RefreshRate;
+    format!(
+        "screen={width}x{height}@{:.0}Hz screen_in_system_memory={} gpu_driver={}",
+        rate.Numerator as f32 / rate.Denominator.max(1) as f32,
+        desc.DesktopImageInSystemMemory.as_bool(),
+        crate::win_sysinfo::driver_version(adapter),
+    )
 }
 
 type Nv12Surface = (ID3D11Texture2D, ID3D11VideoProcessorOutputView);

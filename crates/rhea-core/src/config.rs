@@ -136,6 +136,7 @@ pub struct RheaConfig {
     pub audio_mix_mode: AudioMixMode,
     pub save_chime: bool,
     pub start_armed: bool,
+    pub debug_mode: bool,
     pub hotkeys: HotkeyConfig,
     pub output_dir: PathBuf,
 }
@@ -160,6 +161,7 @@ impl Default for RheaConfig {
             audio_mix_mode: AudioMixMode::SingleMixed,
             save_chime: true,
             start_armed: false,
+            debug_mode: false,
             hotkeys: HotkeyConfig::default(),
             output_dir: default_output_dir(),
         }
@@ -231,6 +233,7 @@ impl RheaConfig {
         ));
         out.push_str(&format!("save_chime = {}\n", self.save_chime));
         out.push_str(&format!("start_armed = {}\n", self.start_armed));
+        out.push_str(&format!("debug_mode = {}\n", self.debug_mode));
         out.push_str(&format!(
             "hotkey_toggle_arm = \"{}\"\n",
             self.hotkeys.toml_value(HotkeySlot::ToggleArm)
@@ -350,6 +353,11 @@ impl RheaConfig {
                 "start_armed" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.start_armed = b;
+                    }
+                }
+                "debug_mode" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.debug_mode = b;
                     }
                 }
                 "hotkey_toggle_arm" => {
@@ -482,6 +490,7 @@ mod tests {
             audio_mix_mode: AudioMixMode::DualTrack,
             save_chime: false,
             start_armed: true,
+            debug_mode: true,
             hotkeys: HotkeyConfig {
                 toggle_arm: HotkeyBinding::parse("Ctrl+Shift+R"),
                 save_replay: HotkeyBinding::parse("F10"),

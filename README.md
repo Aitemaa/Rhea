@@ -83,12 +83,25 @@ rhea record                                    # IPC: toggle manual recording
 rhea toggle-replay                             # IPC: start/stop replay buffer (alias: toggle-arm)
 rhea status                                    # IPC: print live recorder status
 rhea quit                                      # IPC: clean shutdown
+rhea report                                    # write a debug report (logs, crashes, settings) and print its path
 rhea --version                                 # print version
 rhea --bench-startup                           # JSON startup + probe + RSS timings
 rhea --screenshot out.png [--light]            # offscreen 2x HiDPI PNG render
 ```
 
-On Windows, each capture session writes a health log (frame rate, repeated and dropped frames, encoder backlog, audio gaps) to `%APPDATA%\rhea\capture.log`.
+## Troubleshooting
+
+Stutter, crash, or anything odd:
+
+1. Press `?` and turn on **Debug mode**.
+2. Play until the problem happens. Save a replay of it if you can.
+3. Press `?` and click **Save report**. The `logs` folder opens with a `report-….txt` file.
+
+If Rhea crashed, start it again and save the report then. `rhea report` does the same from a terminal, even when the app will not start.
+
+The report starts with a diagnosis: `!encoder_behind`, `!capture_late`, `!screen_still`, `!audio_gap`, `!capture_interrupted`, `!capture_stuck` and so on, each with a short explanation. Below that are your settings, hardware, crash records and the latest logs. It is a plain text file that stays on your PC until you share it. Your home folder path is hidden, but audio device names and clip file names are included.
+
+Rhea always keeps a small log, with one line every 10 seconds while recording. Debug mode writes one every second and adds slow frames and system load. Logs live in `%APPDATA%\rhea\logs` on Windows and `~/.config/rhea/logs` on Linux, and old ones are removed automatically.
 
 On Linux, override auto-detected GTK theme with `RHEA_THEME=dark` or `RHEA_THEME=light`.
 

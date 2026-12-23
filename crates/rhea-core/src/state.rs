@@ -146,6 +146,8 @@ pub enum UiAction {
     CancelHotkeyCapture,
     SetHotkey(HotkeySlot, Option<HotkeyBinding>),
     ResetHotkeys,
+    ToggleDebugMode,
+    SaveDebugReport,
     ToggleTheme,
     Quit,
 }
@@ -163,6 +165,7 @@ pub struct AppState {
     pub recording_hotkey: Option<HotkeySlot>,
     pub hotkey_error: Option<String>,
     pub diagnostic_error: Option<String>,
+    pub previous_run_crashed: bool,
 }
 
 impl AppState {
@@ -182,6 +185,7 @@ impl AppState {
             recording_hotkey: None,
             hotkey_error: None,
             diagnostic_error: None,
+            previous_run_crashed: false,
         };
         state.refresh_selected_encoder();
         state
@@ -334,6 +338,12 @@ impl AppState {
                     ThemeMode::Dark => ThemeMode::Light,
                     ThemeMode::Light => ThemeMode::Dark,
                 };
+            }
+            UiAction::ToggleDebugMode => {
+                self.config.debug_mode = !self.config.debug_mode;
+            }
+            UiAction::SaveDebugReport => {
+                self.previous_run_crashed = false;
             }
             UiAction::OpenClipsFolder
             | UiAction::OpenClip(_)

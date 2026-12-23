@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod debug_report;
 mod theme_os;
 
 #[cfg(target_os = "linux")]
@@ -7,6 +8,8 @@ mod linux_app;
 
 #[cfg(windows)]
 mod win_app;
+#[cfg(windows)]
+mod win_crash;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -15,6 +18,7 @@ use rhea_core::config::default_config_path;
 use rhea_core::{
     AppState, AudioDeviceInfo, AudioDeviceKind, DisplayInfo, EncodeBackend, GpuAdapter, GpuVendor,
     HardwareEncoderInfo, ProbeReport, RecentClip, RecorderMode, RheaConfig, ThemeMode, VideoCodec,
+    diag,
 };
 use rhea_encode::probe_hardware;
 use rhea_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, render_screenshot_png, render_ui};
@@ -68,6 +72,17 @@ fn main() {
                 }
                 return;
             }
+            "report" => {
+                attach_parent_console_if_cli();
+                match debug_report::save(&load_config(), &probe_hardware()) {
+                    Ok(path) => println!("{}", path.display()),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             "--bench-startup" => {
                 attach_parent_console_if_cli();
                 run_bench_startup(t0);
@@ -103,12 +118,18 @@ fn main() {
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let theme = detect_os_theme();
     let config = load_config();
+    let previous_run_crashed = debug_report::start_logging(&config);
 
     #[cfg(target_os = "linux")]
-    let res = linux_app::run_linux_gui(theme, config, start_minimized);
+    let res = linux_app::run_linux_gui(theme, config, start_minimized, previous_run_crashed);
 
     #[cfg(windows)]
-    let res = win_app::run_win_gui(theme, config, start_minimized);
+    let res = win_app::run_win_gui(theme, config, start_minimized, previous_run_crashed);
+
+    if let Err(e) = &res {
+        diag::log(format!("could not start: {e}"));
+    }
+    diag::finish();
 
     if let Err(e) = res {
         attach_parent_console_if_cli();
@@ -137,6 +158,7 @@ fn print_help() {
            rhea probe [--json]                          Enumerate GPUs & hardware video encoders\n  \
            rhea save | record | toggle-replay | quit    Send IPC command (alias: toggle-arm)\n  \
            rhea status                                  Query live status JSON via IPC\n  \
+           rhea report                                  Write a debug report (logs, crashes, settings) & print its path\n  \
            rhea --bench-startup                         Print cold-start & private RAM JSON\n  \
            rhea --screenshot <out.png> [--light] [--shortcuts]\n  \
            rhea --version                               Print version",

@@ -1,12 +1,10 @@
-//! Background threads that keep disk I/O off the capture thread.
+//! Background thread that keeps disk I/O off the capture thread.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::Write;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use rhea_core::{EncodedPacket, TrackKind};
+use rhea_core::{EncodedPacket, TrackKind, diag};
 use rhea_mux::FragmentedMp4Writer;
 
 /// Streams packets into a fragmented MP4; dropping it finalizes the file.
@@ -19,15 +17,24 @@ impl RecordingSink {
     pub fn spawn<W: Write + Send + 'static>(mut writer: FragmentedMp4Writer<W>) -> Self {
         let (tx, rx) = mpsc::channel::<EncodedPacket>();
         let worker = thread::spawn(move || {
+            let mut failed = false;
             for pkt in rx {
-                let _ = match pkt.track {
+                let written = match pkt.track {
                     TrackKind::Video => writer.write_video_packet(&pkt),
                     TrackKind::AudioDesktop | TrackKind::AudioMic => {
                         writer.write_audio_packet(&pkt)
                     }
                 };
+                if let Err(e) = written
+                    && !failed
+                {
+                    failed = true;
+                    diag::log(format!("recording write failed: {e}"));
+                }
             }
-            let _ = writer.finish();
+            if let Err(e) = writer.finish() {
+                diag::log(format!("recording could not be finalized: {e}"));
+            }
         });
         Self {
             tx: Some(tx),
@@ -47,37 +54,6 @@ impl Drop for RecordingSink {
         drop(self.tx.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
-        }
-    }
-}
-
-/// Plain-text capture health log, restarted with every capture session.
-pub struct CaptureLog {
-    tx: Option<Sender<String>>,
-}
-
-impl CaptureLog {
-    pub fn create(path: &Path) -> Self {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let Ok(file) = File::create(path) else {
-            return Self { tx: None };
-        };
-        let (tx, rx) = mpsc::channel::<String>();
-        thread::spawn(move || {
-            let mut out = BufWriter::new(file);
-            for line in rx {
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
-            }
-        });
-        Self { tx: Some(tx) }
-    }
-
-    pub fn line(&self, text: String) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(text);
         }
     }
 }

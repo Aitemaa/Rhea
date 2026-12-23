@@ -21,6 +21,7 @@ const RADIUS_SM: f32 = 7.0;
 const RADIUS_CTRL: f32 = 8.0;
 const RADIUS_BTN: f32 = 10.0;
 const RADIUS_CARD: f32 = 12.0;
+const CRASH_NOTICE: &str = "Rhea closed unexpectedly last time. Click here to save a debug report.";
 
 #[derive(Debug, Clone)]
 pub struct HitZone {
@@ -396,6 +397,7 @@ fn draw_left_deck(
                 .as_deref()
                 .map(|m| (m, false))
         })
+        .or(state.previous_run_crashed.then_some((CRASH_NOTICE, true)))
     {
         let toast_h = 26.0;
         let toast_rect = Rect::new(ix, y, iw, toast_h);
@@ -416,6 +418,12 @@ fn draw_left_deck(
             FontWeight::Regular,
             if is_err { pal.amber } else { pal.text },
         );
+        if msg == CRASH_NOTICE {
+            layout.hits.push(HitZone {
+                rect: toast_rect,
+                action: UiAction::SaveDebugReport,
+            });
+        }
         y += toast_h + 10.0;
     }
 
@@ -1602,19 +1610,7 @@ fn draw_audio_channel(
         pal.muted,
     );
 
-    c.fill_round_rect(sw_rect, sw_h * 0.5, pal.surface_2);
-    c.stroke_round_rect(sw_rect, sw_h * 0.5, 1.0, pal.line_strong);
-    let thumb_cx = if enabled {
-        sw_rect.x + sw_rect.w - 7.5
-    } else {
-        sw_rect.x + 7.5
-    };
-    c.fill_circle(
-        thumb_cx,
-        sw_rect.y + sw_h * 0.5,
-        4.5,
-        if enabled { pal.text } else { pal.muted },
-    );
+    draw_switch(c, sw_rect, enabled, pal);
 
     // Middle recording volume slider row (software gain 0..=200%, unity tick at 100%)
     let clamped_pct = volume_pct.min(RheaConfig::MAX_AUDIO_VOLUME_PCT);
@@ -1752,6 +1748,44 @@ fn draw_audio_channel(
     });
 }
 
+fn draw_switch(c: &mut Canvas<'_>, rect: Rect, enabled: bool, pal: &Palette) {
+    let radius = rect.h * 0.5;
+    c.fill_round_rect(rect, radius, pal.surface_2);
+    c.stroke_round_rect(rect, radius, 1.0, pal.line_strong);
+    let thumb_cx = if enabled {
+        rect.x + rect.w - radius
+    } else {
+        rect.x + radius
+    };
+    c.fill_circle(
+        thumb_cx,
+        rect.y + radius,
+        4.5,
+        if enabled { pal.text } else { pal.muted },
+    );
+}
+
+fn draw_small_button(
+    c: &mut Canvas<'_>,
+    layout: &mut FrameLayout,
+    rect: Rect,
+    label: &str,
+    action: UiAction,
+    pal: &Palette,
+    hover: Option<(f32, f32)>,
+) {
+    let hovered = hover.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+    let (bg, border, fg) = if hovered {
+        (pal.surface_2, pal.line_strong, pal.text)
+    } else {
+        (pal.surface, pal.line, pal.muted)
+    };
+    c.fill_round_rect(rect, RADIUS_SM, bg);
+    c.stroke_round_rect(rect, RADIUS_SM, 1.0, border);
+    c.draw_text_centered(label, rect, 10.0, FontWeight::Medium, fg);
+    layout.hits.push(HitZone { rect, action });
+}
+
 fn draw_shortcuts_modal(
     c: &mut Canvas<'_>,
     layout: &mut FrameLayout,
@@ -1770,7 +1804,7 @@ fn draw_shortcuts_modal(
     });
 
     let mw = (w - 48.0).min(492.0);
-    let mh = 426.0;
+    let mh = 456.0;
     let card = Rect::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh);
 
     c.fill_round_rect(
@@ -1950,6 +1984,58 @@ fn draw_shortcuts_modal(
         ry += 34.0;
     }
 
+    // 3. Troubleshooting: detailed logging switch + shareable report
+    c.fill_rect(
+        Rect::new(card.x + 20.0, ry + 1.0, card.w - 40.0, 1.0),
+        pal.line,
+    );
+    ry += 12.0;
+    let debug_on = state.config.debug_mode;
+    let sw_rect = Rect::new(card.x + 20.0, ry + 5.0, 26.0, 15.0);
+    draw_switch(c, sw_rect, debug_on, pal);
+    c.draw_text(
+        "Debug mode",
+        card.x + 92.0,
+        ry + 6.0,
+        11.5,
+        FontWeight::Regular,
+        pal.text,
+    );
+    let name_w = c.measure_text("Debug mode", 11.5, FontWeight::Regular);
+    let report_rect = Rect::new(card.x + card.w - 20.0 - 96.0, ry, 96.0, 25.0);
+    let note_x = card.x + 92.0 + name_w + 10.0;
+    let note = c.fit_text_ellipsis(
+        if debug_on {
+            "On · logging every second"
+        } else {
+            "Off · basic log only"
+        },
+        report_rect.x - note_x - 10.0,
+        10.5,
+        FontWeight::Regular,
+    );
+    c.draw_text(
+        &note,
+        note_x,
+        ry + 6.5,
+        10.5,
+        FontWeight::Regular,
+        pal.muted,
+    );
+    layout.hits.push(HitZone {
+        rect: Rect::new(card.x + 20.0, ry, report_rect.x - card.x - 30.0, 25.0),
+        action: UiAction::ToggleDebugMode,
+    });
+    draw_small_button(
+        c,
+        layout,
+        report_rect,
+        "Save report",
+        UiAction::SaveDebugReport,
+        pal,
+        hover,
+    );
+
     // Footer: contextual status/hint + Reset defaults button
     let footer_y = card.y + card.h - 46.0;
     c.fill_rect(
@@ -1964,37 +2050,15 @@ fn draw_shortcuts_modal(
         reset_w,
         25.0,
     );
-    let reset_hover = hover.is_some_and(|(hx, hy)| reset_rect.contains(hx, hy));
-    c.fill_round_rect(
+    draw_small_button(
+        c,
+        layout,
         reset_rect,
-        RADIUS_SM,
-        if reset_hover {
-            pal.surface_2
-        } else {
-            pal.surface
-        },
-    );
-    c.stroke_round_rect(
-        reset_rect,
-        RADIUS_SM,
-        1.0,
-        if reset_hover {
-            pal.line_strong
-        } else {
-            pal.line
-        },
-    );
-    c.draw_text_centered(
         "Reset defaults",
-        reset_rect,
-        10.0,
-        FontWeight::Medium,
-        if reset_hover { pal.text } else { pal.muted },
+        UiAction::ResetHotkeys,
+        pal,
+        hover,
     );
-    layout.hits.push(HitZone {
-        rect: reset_rect,
-        action: UiAction::ResetHotkeys,
-    });
 
     let hint_max_w = (reset_rect.x - (card.x + 20.0) - 10.0).max(80.0);
     let (hint_text, hint_col) = if let Some(err) = &state.hotkey_error {
@@ -2240,6 +2304,24 @@ mod tests {
     }
 
     #[test]
+    fn crash_notice_offers_a_report_until_one_is_saved() {
+        let mut state = sample_state(RecorderMode::Idle);
+        state.stats.last_status_message = None;
+        state.diagnostic_error = None;
+        state.previous_run_crashed = true;
+        let mut pixmap = Pixmap::new(DEFAULT_WIDTH, DEFAULT_HEIGHT).expect("pixmap");
+        let offers = |layout: &FrameLayout| {
+            layout
+                .hits
+                .iter()
+                .any(|h| h.action == UiAction::SaveDebugReport)
+        };
+        assert!(offers(&render_ui(&mut pixmap, &state, 1.0, None)));
+        state.apply_action(UiAction::SaveDebugReport);
+        assert!(!offers(&render_ui(&mut pixmap, &state, 1.0, None)));
+    }
+
+    #[test]
     fn shortcuts_modal_exposes_hotkey_capture_reset_and_stays_in_bounds() {
         let mut state = sample_state(RecorderMode::Armed);
         state.show_shortcuts = true;
@@ -2293,6 +2375,18 @@ mod tests {
                 .any(|h| h.action == UiAction::CancelHotkeyCapture)
         );
         assert_eq!(layout.hit_test(8.0, 8.0), Some(UiAction::ToggleShortcuts));
+
+        for action in [UiAction::ToggleDebugMode, UiAction::SaveDebugReport] {
+            let hit = layout
+                .hits
+                .iter()
+                .find(|h| h.action == action)
+                .expect("troubleshooting hit zone");
+            assert_eq!(
+                layout.hit_test(hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5),
+                Some(action)
+            );
+        }
 
         // Capture mode renders cleanly as well
         state.recording_hotkey = Some(HotkeySlot::SaveReplay);
