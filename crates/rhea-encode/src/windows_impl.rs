@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::ptr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::pacing::{FrameClock, SlotChoice, SlotTracker};
@@ -11,16 +12,16 @@ use rhea_core::diag::{self, Stage};
 use rhea_core::health::{CaptureWindow, Finding, StageTimes};
 use rhea_core::{
     DisplayInfo, EncodeBackend, EncodedPacket, GpuAdapter, GpuVendor, HardwareEncoderInfo,
-    ProbeReport, ResolutionPreset, TrackKind, VideoCodec,
+    ProbeReport, Resolution, Thumbnail, TrackKind, VideoCodec,
 };
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
@@ -37,9 +38,10 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
     DXGI_ERROR_INVALID_CALL, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
-    IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
@@ -70,7 +72,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{GUID, HRESULT, Interface, PCWSTR};
 
 const NV12_POOL_LEN: usize = 4;
 const NV12_POOL_MAX: usize = 12;
@@ -80,6 +82,7 @@ const ENCODER_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const FIRST_FRAME_WAIT_MS: u32 = 33;
 const MAX_CONSECUTIVE_DUPL_FAILURES: u32 = 20;
 const MAX_PTS_JUMP_100NS: i64 = 50_000_000; // 5 seconds
+const PREVIEW_INTERVAL: Duration = Duration::from_secs(2);
 const QUALITY_PRESET_MAX_PIXEL_RATE: u64 = 2560 * 1440 * 60;
 
 /// Categorized capture/encode step failure so the worker can back off on transient
@@ -225,10 +228,12 @@ pub fn probe_windows() -> ProbeReport {
                     let primary = rect.left == 0 && rect.top == 0;
                     report.displays.push(DisplayInfo {
                         id: dev_name.clone(),
-                        name: format!("{dev_name} ({width}x{height})"),
+                        name: dev_name
+                            .trim_start_matches(r"\\.\")
+                            .replace("DISPLAY", "Display "),
                         width,
                         height,
-                        refresh_hz: 60,
+                        refresh_hz: refresh_rate(&odesc.DeviceName).unwrap_or(60),
                         primary,
                         adapter_id: Some(adapter_id.clone()),
                     });
@@ -363,6 +368,89 @@ fn detect_activate_vendor(activate: &IMFActivate, friendly_name: &str) -> GpuVen
     GpuVendor::from_name_hint(friendly_name)
 }
 
+/// Copies a frame back to the CPU now and then, without ever waiting for the GPU.
+#[derive(Default)]
+struct PreviewGrabber {
+    staging: Option<ID3D11Texture2D>,
+    in_flight: bool,
+    last: Option<Instant>,
+    failed: bool,
+    ready: Option<Arc<Thumbnail>>,
+}
+
+impl PreviewGrabber {
+    fn poll(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        frame: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) {
+        if self.failed {
+            return;
+        }
+        if let Err(e) = self.try_poll(device, context, frame, width, height) {
+            diag::log(format!("clip previews are off: {e}"));
+            self.failed = true;
+            self.staging = None;
+        }
+    }
+
+    fn try_poll(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        frame: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if !self.in_flight {
+            if self.last.is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL) {
+                return Ok(());
+            }
+            let staging = match &self.staging {
+                Some(tex) => tex,
+                None => self
+                    .staging
+                    .insert(create_nv12_staging(device, width, height)?),
+            };
+            // SAFETY: both textures are NV12, the same size, and belong to this device.
+            unsafe { context.CopyResource(staging, frame) };
+            self.in_flight = true;
+            self.last = Some(Instant::now());
+            return Ok(());
+        }
+
+        let Some(staging) = &self.staging else {
+            self.in_flight = false;
+            return Ok(());
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
+        // SAFETY: mapping our own staging texture; it is unmapped below when this succeeds.
+        match unsafe { context.Map(staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) } {
+            Ok(()) => {
+                let pitch = mapped.RowPitch as usize;
+                let len = pitch * (height as usize + height as usize / 2);
+                // SAFETY: a mapped NV12 texture spans `RowPitch` bytes for every luma and chroma
+                // row, and stays mapped until `Unmap`.
+                let thumb = unsafe {
+                    let bytes = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len);
+                    let thumb = crate::thumbnail::from_nv12(bytes, pitch, width, height);
+                    context.Unmap(staging, 0);
+                    thumb
+                };
+                self.in_flight = false;
+                self.ready = thumb.map(Arc::new);
+                Ok(())
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(()),
+            Err(e) => Err(format!("Map: {e}")),
+        }
+    }
+}
+
 struct ActivatedMft {
     mft: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
@@ -420,16 +508,19 @@ pub struct WindowsCaptureSession {
     frame_stages: StageTimes,
     repeat_run: u64,
     consecutive_dupl_failures: u32,
+    preview: PreviewGrabber,
     _timer_resolution: TimerResolutionGuard,
     // IMPORTANT: Keep last so all COM/MF/D3D11 interfaces drop before `MFShutdown`/`CoUninitialize`.
     _mf_com_guard: MfComGuard,
 }
 
 impl WindowsCaptureSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         codec: VideoCodec,
-        preferred_adapter_id: Option<&str>,
-        resolution: ResolutionPreset,
+        encoder_adapter_id: Option<&str>,
+        display_id: Option<&str>,
+        resolution: Resolution,
         fps: u32,
         bitrate_kbps: u32,
         session_start: Instant,
@@ -441,7 +532,10 @@ impl WindowsCaptureSession {
             .map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
 
         let (adapter, output1, src_w, src_h, adapter_vendor) =
-            find_adapter_and_output(&factory, preferred_adapter_id)?;
+            find_adapter_and_output(&factory, display_id)?;
+        let encoder_vendor = encoder_adapter_id
+            .and_then(|id| adapter_vendor_by_id(&factory, id))
+            .unwrap_or(adapter_vendor);
         let (target_w, target_h) = resolution.resolve(src_w, src_h);
         let out_w = (target_w.min(src_w) & !1).max(64);
         let out_h = (target_h.min(src_h) & !1).max(64);
@@ -528,6 +622,7 @@ impl WindowsCaptureSession {
 
         let activated = activate_hw_encoder(
             codec,
+            encoder_vendor,
             adapter_vendor,
             &dxgi_mgr,
             out_w,
@@ -587,6 +682,7 @@ impl WindowsCaptureSession {
             frame_stages: StageTimes::default(),
             repeat_run: 0,
             consecutive_dupl_failures: 0,
+            preview: PreviewGrabber::default(),
             _timer_resolution: TimerResolutionGuard::new(),
             _mf_com_guard: mf_com_guard,
         })
@@ -662,6 +758,13 @@ impl WindowsCaptureSession {
         let Some(current) = self.last_slot else {
             return Ok(());
         };
+        self.preview.poll(
+            &self.device,
+            &self.context,
+            &self.nv12_ring[current].0,
+            self.width,
+            self.height,
+        );
         if first_frame {
             self.clock.restart(Instant::now());
         }
@@ -684,6 +787,11 @@ impl WindowsCaptureSession {
 
     pub fn take_packets(&mut self) -> Vec<EncodedPacket> {
         std::mem::take(&mut self.ready_packets)
+    }
+
+    /// The newest clip preview, if one finished since the last call.
+    pub fn take_thumbnail(&mut self) -> Option<Arc<Thumbnail>> {
+        self.preview.ready.take()
     }
 
     pub fn take_health(&mut self) -> CaptureWindow {
@@ -1431,11 +1539,25 @@ fn extract_sequence_header(mt: &IMFMediaType) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn adapter_vendor_by_id(factory: &IDXGIFactory1, id: &str) -> Option<GpuVendor> {
+    (0..)
+        // SAFETY: enumerating adapters until DXGI reports there are no more.
+        .map_while(|idx| unsafe { factory.EnumAdapters1(idx) }.ok())
+        // SAFETY: `GetDesc1` only reads adapter metadata.
+        .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
+        .find(|desc| luid_to_id(desc.AdapterLuid) == id)
+        .map(|desc| GpuVendor::from_pci_id(desc.VendorId))
+}
+
+type CaptureTarget = (IDXGIAdapter1, IDXGIOutput1, u32, u32, GpuVendor);
+
+/// Finds the wanted display on any graphics card, else the main display, else the first one.
 fn find_adapter_and_output(
     factory: &IDXGIFactory1,
-    preferred_adapter_id: Option<&str>,
-) -> Result<(IDXGIAdapter1, IDXGIOutput1, u32, u32, GpuVendor), String> {
-    let mut fallback = None;
+    display_id: Option<&str>,
+) -> Result<CaptureTarget, String> {
+    let mut main: Option<CaptureTarget> = None;
+    let mut first: Option<CaptureTarget> = None;
     let mut idx = 0u32;
     loop {
         // SAFETY: iterating DXGI adapters.
@@ -1450,28 +1572,60 @@ fn find_adapter_and_output(
         if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
             continue;
         }
-        let aid = luid_to_id(desc.AdapterLuid);
         let vendor = GpuVendor::from_pci_id(desc.VendorId);
-        // SAFETY: checking primary output 0 on this adapter.
-        if let Ok(out) = unsafe { adapter.EnumOutputs(0) }
-            && let Ok(out1) = out.cast::<IDXGIOutput1>()
-            && let Ok(odesc) = unsafe { out.GetDesc() }
-        {
-            let w = (odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left).max(1) as u32;
-            let h = (odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top).max(1) as u32;
-            if preferred_adapter_id == Some(aid.as_str()) {
-                return Ok((adapter, out1, w, h, vendor));
+        let mut out_idx = 0u32;
+        // SAFETY: enumerating outputs on this adapter until DXGI reports there are no more.
+        while let Ok(out) = unsafe { adapter.EnumOutputs(out_idx) } {
+            out_idx += 1;
+            let Ok(out1) = out.cast::<IDXGIOutput1>() else {
+                continue;
+            };
+            // SAFETY: `GetDesc` only reads the output's name and position.
+            let Ok(odesc) = (unsafe { out.GetDesc() }) else {
+                continue;
+            };
+            let area = odesc.DesktopCoordinates;
+            let w = (area.right - area.left).max(1) as u32;
+            let h = (area.bottom - area.top).max(1) as u32;
+            let target = (adapter.clone(), out1, w, h, vendor);
+            if display_id == Some(decode_utf16_z(&odesc.DeviceName).as_str()) {
+                return Ok(target);
             }
-            if fallback.is_none() {
-                fallback = Some((adapter, out1, w, h, vendor));
+            if main.is_none() && area.left == 0 && area.top == 0 {
+                main = Some(target);
+            } else if first.is_none() {
+                first = Some(target);
             }
         }
     }
-    fallback.ok_or_else(|| "No DXGI adapter with an attached display output found".to_string())
+    if let Some(id) = display_id {
+        diag::log(format!("display {id} is not connected, using the main one"));
+    }
+    main.or(first)
+        .ok_or_else(|| "No display is connected to a graphics card".to_string())
 }
 
+fn refresh_rate(device_name: &[u16; 32]) -> Option<u32> {
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `device_name` is a NUL-terminated name from DXGI and `mode` is sized for the call.
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(device_name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    };
+    // Windows reports 0 or 1 for "hardware default".
+    (ok.as_bool() && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn activate_hw_encoder(
     codec: VideoCodec,
+    preferred_vendor: GpuVendor,
     adapter_vendor: GpuVendor,
     dxgi_mgr: &IMFDXGIDeviceManager,
     width: u32,
@@ -1525,18 +1679,20 @@ fn activate_hw_encoder(
     // SAFETY: freeing `MFTEnumEx` array buffer.
     unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
 
-    // Prefer MFTs belonging to the same GPU vendor as the active display adapter for zero-copy.
-    candidates.sort_by_key(|(_, _, v)| usize::from(*v != adapter_vendor));
+    // The chosen graphics card first, then the display's own card, which needs no copying.
+    candidates.sort_by_key(|(_, _, v)| (*v != preferred_vendor, *v != adapter_vendor));
 
     let mut last_err = format!("Failed to configure {} Hardware MFT", codec.label());
     for (act, friendly, vendor) in candidates {
+        // Another vendor's encoder cannot open this device's textures, so it gets CPU copies.
+        let shares_device = vendor == adapter_vendor || matches!(vendor, GpuVendor::Other(_));
         match configure_single_mft(
             &act,
             friendly,
             vendor,
             codec,
             subtype,
-            dxgi_mgr,
+            shares_device.then_some(dxgi_mgr),
             width,
             height,
             fps,
@@ -1544,6 +1700,7 @@ fn activate_hw_encoder(
         ) {
             Ok(activated) => return Ok(activated),
             Err(err) => {
+                diag::log(format!("encoder skipped: {err}"));
                 last_err = err;
             }
         }
@@ -1559,7 +1716,7 @@ fn configure_single_mft(
     vendor: GpuVendor,
     codec: VideoCodec,
     subtype: GUID,
-    dxgi_mgr: &IMFDXGIDeviceManager,
+    dxgi_mgr: Option<&IMFDXGIDeviceManager>,
     width: u32,
     height: u32,
     fps: u32,
@@ -1605,12 +1762,13 @@ fn configure_single_mft(
         };
 
     // 3. Bind D3D11 DXGI manager AFTER async unlock for zero-copy VRAM encoding.
-    let mgr_raw = dxgi_mgr.as_raw() as usize;
-    // SAFETY: `MFT_MESSAGE_SET_D3D_MANAGER` takes the raw `IMFDXGIDeviceManager` pointer value.
-    let d3d11_bound = if d3d11_aware {
-        unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) }.is_ok()
-    } else {
-        false
+    let d3d11_bound = match dxgi_mgr {
+        Some(mgr) if d3d11_aware => {
+            // SAFETY: the message takes the raw `IMFDXGIDeviceManager` pointer value.
+            unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize) }
+                .is_ok()
+        }
+        _ => false,
     };
 
     // 4. Best-effort ICodecAPI tuning: peak-constrained VBR, quality preset, 2-second GOP,

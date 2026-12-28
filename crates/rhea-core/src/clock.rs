@@ -24,6 +24,32 @@ pub fn time_of_day() -> String {
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `Today, 20:48`, `Yesterday, 20:48`, `Dec 24, 20:48` or `Dec 24 2025, 20:48`.
+/// Both arguments are seconds since the epoch, already shifted to local time.
+pub fn friendly_time(local_secs: i64, now_local_secs: i64) -> String {
+    let day = local_secs.div_euclid(86_400);
+    let tod = local_secs.rem_euclid(86_400);
+    let today = now_local_secs.div_euclid(86_400);
+    let (year, month, date) = civil_from_days(day);
+    let name = match today - day {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => {
+            let month = MONTHS[(month as usize - 1) % 12];
+            if civil_from_days(today).0 == year {
+                format!("{month} {date}")
+            } else {
+                format!("{month} {date} {year}")
+            }
+        }
+    };
+    format!("{name}, {:02}:{:02}", tod / 3600, (tod % 3600) / 60)
+}
+
 /// Howard Hinnant's civil-from-days algorithm (zero external date crates).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -48,5 +74,13 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_810), (2026, 12, 23));
+    }
+    #[test]
+    fn friendly_time_names_recent_days() {
+        let now = 20_810 * 86_400 + 12 * 3600;
+        assert_eq!(friendly_time(now - 60, now), "Today, 11:59");
+        assert_eq!(friendly_time(now - 13 * 3600, now), "Yesterday, 23:00");
+        assert_eq!(friendly_time(now - 5 * 86_400, now), "Dec 18, 12:00");
+        assert_eq!(friendly_time(now - 365 * 86_400, now), "Dec 23 2025, 12:00");
     }
 }

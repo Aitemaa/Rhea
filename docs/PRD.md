@@ -101,8 +101,8 @@ Rhea Reel is engineered around vendor-neutral OS/graphics interfaces rather than
 
 ### Core Workflows (v0.1 MVP)
 1. **Instant Replay Buffer:**
-   - Configurable replay window: `15 s`, `30 s` (default), `60 s`, `90 s`, `120 s`.
-   - Configurable output presets: **1080p60** (default, native aspect ratio preserved), **1440p60**, **Native 60**, or **Native 30**; bitrate `6 / 12 (default) / 20 / 35 Mbps`; CBR or VBR rate control; 2-second GOP interval (`IDR` every 2 s) so saved clips start cleanly within 0–2 s of the requested duration.
+   - Configurable replay window: any length from `5 s` to `5 min`, `30 s` by default.
+   - Free output settings: any height from 360p to native (**1080p** by default, aspect ratio preserved), `15–240` fps (`60` by default) and `2–80 Mbps` (`12` by default), each with suggested values; CBR or VBR rate control; 2-second GOP interval (`IDR` every 2 s) so saved clips start cleanly within 0–2 s of the requested duration.
    - Strictly bounded RAM ring buffer storing compressed elementary video + audio packets with monotonic microsecond PTS/DTS timestamps; evicts oldest whole GOP when capacity is reached.
    - Pressing **Save Replay** (`Alt+F10` default) snapshots the ring buffer from the earliest valid IDR keyframe covering the window, muxes to `Rhea_YYYY-MM-DD_HH-MM-SS.mp4` (`faststart` `moov`-first layout) on a background I/O thread, plays a subtle confirmation chime (optional), and fires a native OS notification.
 2. **Manual Recording:**
@@ -113,10 +113,9 @@ Rhea Reel is engineered around vendor-neutral OS/graphics interfaces rather than
 4. **Hardware Probe & Diagnostics Panel:**
    - Displays detected GPUs (vendor badge: NVIDIA / AMD / Intel), active encoder name (e.g., `NVIDIA NVENC H.264`, `AMD VCN H.264`, `Intel Arc QSV H.264`), zero-copy status, live ring-buffer RAM usage (`42.4 / 45.0 MB`), actual capture FPS, and dropped-frame counter.
 5. **Compact Control Window & Recent Clips Shelf:**
-   - Single compact window (default `520 × 620` logical px) with:
-     - Top status header: live `REC` / `ARMED` / `IDLE` pill with `#E8262D` tally dot, live buffer meter, one-click Arm/Disarm & Save buttons.
-     - Settings cards: Display, GPU & Codec, Resolution/FPS/Bitrate, Replay Duration, Audio Sources, Save Folder, Hotkeys.
-     - Recent Clips list (last 10 saved clips with duration, file size, timestamp) with 1-click **Open**, **Copy File**, **Reveal in Explorer/Files**, and **Delete**.
+   - Single compact window (default `716 × 612` logical px) with two tabs:
+     - **Clips:** how much replay is ready, a bar to drag to save less of it, Save and Record buttons, desktop and mic mute buttons with level meters, and the saved clips with previews, duration, size and time. Each clip has **Play**, **Copy**, **Rename**, **Show in folder** and **Delete** with undo (Recycle Bin or trash).
+     - **Settings:** Video, Audio, Replay, Shortcuts and General pages. Every number can be typed. Changes that would clear the replay ask first.
    - Closing the window minimizes to system tray while armed (or exits cleanly when disarmed / via `Quit`), guaranteeing **0 processes** after explicit Quit.
 6. **System Tray & Anti-Cheat-Safe Hotkeys:**
    - **Windows:** `RegisterHotKey` for global Save Replay (`Alt+F10`), Toggle Manual Record (`Alt+F9`), Toggle Arm (`Alt+F8`), and Mic Mute (`Alt+M`). Zero `WH_KEYBOARD_LL` hooks.
@@ -131,7 +130,7 @@ Rhea Reel is engineered around vendor-neutral OS/graphics interfaces rather than
 | `R` | `Alt+F9` / `rhea record` | Start / stop manual recording |
 | `M` | `Alt+M` / `rhea toggle-mic` | Mute / unmute microphone |
 | `O` | — | Open clips output folder |
-| `?` | — | Keyboard shortcuts overlay |
+| `?` / `F1` | — | Shortcuts page |
 | `Esc` / `Ctrl+W` | — | Hide to tray (if armed) or close |
 | `Ctrl+Q` | `rhea quit` | Stop capture & exit cleanly (0 processes) |
 
@@ -225,7 +224,7 @@ rhea --screenshot out.png [--light]      # deterministic offscreen PNG render of
 - Implement `rhea-mux` pure-Rust `faststart` MP4 & fMP4 muxer with automated bitstream/box validation tests.
 - Implement Windows zero-copy pipeline (`WGC`/`DXGI` → `D3D11 VideoProcessor` → `Media Foundation HW MFT` + `WASAPI Loopback/Mic` + `AAC MFT` + `RegisterHotKey` + Tray).
 - Implement Linux Wayland/Niri pipeline (`ext-image-copy-capture-v1` → `Vulkan Compute + Vulkan Video` / `VA-API` + `PipeWire` audio + Unix socket IPC).
-- Build native K·A·R·E·L·I control window (dark + light theme, live GPU/buffer readout, recent clips shelf, `?` shortcuts overlay).
+- Build native K·A·R·E·L·I control window (dark + light theme, live GPU/buffer readout, saved clips, settings with free input).
 - Implement `--bench-startup` and `--screenshot` offscreen renders (`docs/screenshots/rhea-dark.png`, `docs/screenshots/rhea-light.png`) and verify visually.
 
 ### M2 — Packaging, Multi-GPU Matrix Verification & Release Pipeline

@@ -2,13 +2,14 @@
 
 use std::fs::{self, File};
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::audio_gain::AudioGainState;
+use crate::clip_file::{append_info, info_box, scan_library};
 #[cfg(windows)]
 use crate::packet_sink::RecordingSink;
 use rhea_core::clock::timestamp_slug;
@@ -16,7 +17,9 @@ use rhea_core::diag::{self, Stage};
 #[cfg(windows)]
 use rhea_core::health::Finding;
 use rhea_core::health::{CaptureWindow, describe_clip};
-use rhea_core::{GopRingBuffer, LiveStats, ProbeReport, RecentClip, RecorderMode, RheaConfig};
+use rhea_core::{
+    ClipLibrary, GopRingBuffer, LiveStats, ProbeReport, RecorderMode, RheaConfig, Thumbnail,
+};
 use rhea_mux::{
     AudioTrackConfig, FragmentedMp4Writer, VideoColor, VideoTrackConfig, mux_faststart_mp4,
 };
@@ -40,12 +43,56 @@ struct SharedEngine {
     config: RheaConfig,
     ring: GopRingBuffer,
     stats: LiveStats,
-    recent_clips: Vec<RecentClip>,
+    library: Arc<ClipLibrary>,
+    /// The newest preview frame, stored inside whatever is saved next.
+    thumbnail: Option<Arc<Thumbnail>>,
+    /// Keeps the replay filling underneath a recording that started while it was on.
+    keep_replay: bool,
+    finished_recording: Option<PathBuf>,
     active_width: u32,
     active_height: u32,
     audio_config: AudioTrackConfig,
-    save_requested: bool,
-    record_file: Option<PathBuf>,
+}
+
+impl SharedEngine {
+    fn forget_replay(&mut self) {
+        self.ring.clear();
+        self.thumbnail = None;
+        self.stats.buffer_used_bytes = 0;
+        self.stats.buffer_duration_secs = 0.0;
+    }
+
+    fn go_idle(&mut self) {
+        self.mode = RecorderMode::Idle;
+        self.keep_replay = false;
+        self.forget_replay();
+        self.stats.fps = 0.0;
+        self.stats.recording_elapsed_secs = 0;
+        self.stats.recording_bytes = 0;
+    }
+
+    fn stores_replay(&self) -> bool {
+        self.mode == RecorderMode::Armed || self.keep_replay
+    }
+
+    fn recording_failed(&mut self, message: String) {
+        self.stats.last_status_message = Some(message);
+        self.mode = if self.keep_replay {
+            RecorderMode::Armed
+        } else {
+            RecorderMode::Idle
+        };
+    }
+}
+
+/// Everything the window needs to draw the current state of capture.
+#[derive(Debug, Clone)]
+pub struct EngineSnapshot {
+    pub mode: RecorderMode,
+    pub stats: LiveStats,
+    pub library: Arc<ClipLibrary>,
+    /// A recording that finished since the last snapshot.
+    pub finished_recording: Option<PathBuf>,
 }
 
 pub struct CaptureEngine {
@@ -72,24 +119,22 @@ impl CaptureEngine {
             stats.zero_copy = sel.zero_copy;
         }
 
-        let recent_clips = scan_recent_clips(&config.output_dir);
+        let library = Arc::new(scan_library(&config.output_dir, &[]));
         let ring = GopRingBuffer::new(config.ring_budget_bytes(), config.replay_seconds);
-        let audio_gains = Arc::new(AudioGainState::new(
-            config.desktop_volume_pct,
-            config.mic_volume_pct,
-        ));
+        let audio_gains = Arc::new(AudioGainState::new(&config));
 
         let shared = Arc::new(Mutex::new(SharedEngine {
             mode: RecorderMode::Idle,
             config,
             ring,
             stats,
-            recent_clips,
+            library,
+            thumbnail: None,
+            keep_replay: false,
+            finished_recording: None,
             active_width: 1920,
             active_height: 1080,
             audio_config: AudioTrackConfig::default(),
-            save_requested: false,
-            record_file: None,
         }));
 
         Self {
@@ -112,38 +157,29 @@ impl CaptureEngine {
         }
     }
 
+    /// Applies new settings. Only capture settings restart capture, which empties the replay.
     pub fn update_config(&mut self, config: RheaConfig) {
-        self.audio_gains
-            .set(config.desktop_volume_pct, config.mic_volume_pct);
-        let mut restart_mode: Option<RecorderMode> = None;
+        self.audio_gains.update(&config);
+        let mut restart = false;
+        let mut folder_changed = false;
         if let Ok(mut guard) = self.shared.lock() {
-            let pipeline_changed = guard.config.codec != config.codec
-                || guard.config.resolution != config.resolution
-                || guard.config.fps != config.fps
-                || guard.config.bitrate_kbps != config.bitrate_kbps
-                || guard.config.gpu_preference != config.gpu_preference
-                || guard.config.desktop_audio_enabled != config.desktop_audio_enabled
-                || guard.config.desktop_audio_device_id != config.desktop_audio_device_id
-                || guard.config.mic_enabled != config.mic_enabled
-                || guard.config.mic_device_id != config.mic_device_id
-                || guard.config.audio_mix_mode != config.audio_mix_mode;
+            restart = guard.config.capture() != config.capture() && guard.mode.is_active();
+            folder_changed = guard.config.output_dir != config.output_dir;
             let budget = config.ring_budget_bytes();
-            let secs = config.replay_seconds;
-            guard.ring.reconfigure(budget, secs);
+            guard.ring.reconfigure(budget, config.replay_seconds);
             guard.stats.buffer_cap_bytes = budget;
-            guard.recent_clips = scan_recent_clips(&config.output_dir);
             guard.config = config;
-            if pipeline_changed && guard.mode.is_active() {
-                guard.ring.clear();
-                guard.stats.buffer_used_bytes = 0;
-                guard.stats.buffer_duration_secs = 0.0;
-                restart_mode = Some(guard.mode);
+            if restart {
+                guard.forget_replay();
             }
         }
-        if let Some(mode) = restart_mode {
+        if folder_changed {
+            self.refresh_library();
+        }
+        if restart {
             diag::log("settings changed, restarting capture");
             self.stop_worker();
-            self.set_mode(mode);
+            self.ensure_worker_running();
         }
     }
 
@@ -153,22 +189,17 @@ impl CaptureEngine {
             RecorderMode::Idle => {
                 self.stop_worker();
                 if let Ok(mut guard) = self.shared.lock() {
-                    guard.mode = RecorderMode::Idle;
-                    guard.ring.clear();
-                    guard.stats.fps = 0.0;
-                    guard.stats.buffer_used_bytes = 0;
-                    guard.stats.buffer_duration_secs = 0.0;
-                    guard.stats.recording_elapsed_secs = 0;
+                    guard.go_idle();
                 }
             }
             RecorderMode::Armed | RecorderMode::Recording => {
                 if let Ok(mut guard) = self.shared.lock() {
+                    guard.keep_replay = mode == RecorderMode::Armed || guard.stores_replay();
                     guard.mode = mode;
                     guard.stats.last_status_message = None;
                     guard.stats.dropped_frames = 0;
-                    if mode == RecorderMode::Recording {
-                        guard.stats.recording_elapsed_secs = 0;
-                    }
+                    guard.stats.recording_elapsed_secs = 0;
+                    guard.stats.recording_bytes = 0;
                 }
                 self.ensure_worker_running();
             }
@@ -176,25 +207,43 @@ impl CaptureEngine {
         }
     }
 
-    pub fn save_replay(&self) -> Result<PathBuf, String> {
-        let result = self.write_replay();
+    pub fn clear_message(&self) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.stats.last_status_message = None;
+        }
+    }
+
+    pub fn refresh_library(&self) {
+        refresh_library(&self.shared);
+    }
+
+    /// Saves the last `seconds` of replay, or all of it.
+    pub fn save_replay(&self, seconds: Option<u32>) -> Result<PathBuf, String> {
+        let result = self.write_replay(seconds);
         if let Err(e) = &result {
             diag::log(format!("replay save failed: {e}"));
         }
         result
     }
 
-    fn write_replay(&self) -> Result<PathBuf, String> {
+    fn write_replay(&self, seconds: Option<u32>) -> Result<PathBuf, String> {
         let snapshot_start = Instant::now();
-        let (snapshot, video_cfg, audio_cfg, output_dir) = {
-            let mut guard = self
+        let (snapshot, video_cfg, audio_cfg, output_dir, thumbnail) = {
+            let guard = self
                 .shared
                 .lock()
                 .map_err(|_| "engine lock poisoned".to_string())?;
             let snap = guard
                 .ring
-                .snapshot(guard.config.replay_seconds)
-                .ok_or_else(|| "Replay buffer is empty — arm replay first".to_string())?;
+                .snapshot(seconds.unwrap_or(guard.config.replay_seconds))
+                .ok_or_else(|| {
+                    if guard.stores_replay() {
+                        "Nothing to save yet. Replay has only just started."
+                    } else {
+                        "Nothing to save. Turn on replay first."
+                    }
+                    .to_string()
+                })?;
             let vcfg = VideoTrackConfig {
                 codec: guard.config.codec,
                 width: guard.active_width,
@@ -208,14 +257,17 @@ impl CaptureEngine {
                 None
             };
             let out_dir = guard.config.output_dir.clone();
-            guard.save_requested = false;
-            (snap, vcfg, acfg, out_dir)
+            (snap, vcfg, acfg, out_dir, guard.thumbnail.clone())
         };
 
         let start = Instant::now();
         let snapshot_ms = (start - snapshot_start).as_millis();
-        let mp4_bytes = mux_faststart_mp4(&snapshot, &video_cfg, audio_cfg.as_ref())
+        let mut mp4_bytes = mux_faststart_mp4(&snapshot, &video_cfg, audio_cfg.as_ref())
             .map_err(|e| format!("MP4 mux: {e}"))?;
+        mp4_bytes.extend(info_box(
+            (snapshot.duration_us / 1_000) as u32,
+            thumbnail.as_deref(),
+        ));
         let mux_ms = start.elapsed().as_millis();
 
         fs::create_dir_all(&output_dir)
@@ -234,23 +286,32 @@ impl CaptureEngine {
             elapsed_ms - mux_ms,
             describe_clip(&pts, video_cfg.fps.min(MAX_CAPTURE_FPS))
         ));
-        let recent_clips = scan_recent_clips(&output_dir);
-        if let Ok(mut guard) = self.shared.lock() {
-            guard.stats.last_status_message = Some(format!(
-                "Saved {filename} ({} in {elapsed_ms} ms)",
-                rhea_core::format_bytes(mp4_bytes.len() as u64)
-            ));
-            guard.recent_clips = recent_clips;
-        }
+        self.clear_message();
+        self.refresh_library();
 
         Ok(final_path)
     }
 
-    pub fn snapshot_ui(&self) -> (RecorderMode, LiveStats, Vec<RecentClip>) {
-        if let Ok(guard) = self.shared.lock() {
-            (guard.mode, guard.stats.clone(), guard.recent_clips.clone())
-        } else {
-            (RecorderMode::Idle, LiveStats::default(), Vec::new())
+    pub fn snapshot_ui(&self) -> EngineSnapshot {
+        match self.shared.lock() {
+            Ok(mut guard) => {
+                let mut stats = guard.stats.clone();
+                if guard.mode.is_active() {
+                    (stats.desktop_level, stats.mic_level) = self.audio_gains.peaks();
+                }
+                EngineSnapshot {
+                    mode: guard.mode,
+                    stats,
+                    library: Arc::clone(&guard.library),
+                    finished_recording: guard.finished_recording.take(),
+                }
+            }
+            Err(_) => EngineSnapshot {
+                mode: RecorderMode::Idle,
+                stats: LiveStats::default(),
+                library: Arc::default(),
+                finished_recording: None,
+            },
         }
     }
 
@@ -275,20 +336,14 @@ impl CaptureEngine {
         self.stop_worker();
 
         let status = match prev_mode {
-            RecorderMode::Recording => "Recording saved · stopped before sleep",
-            _ => "Replay stopped before sleep",
+            RecorderMode::Recording => {
+                "Recording saved. It stopped because the computer went to sleep."
+            }
+            _ => "Replay turned off because the computer went to sleep.",
         };
         if let Ok(mut guard) = self.shared.lock() {
-            guard.mode = RecorderMode::Idle;
-            guard.ring.clear();
-            guard.stats.fps = 0.0;
-            guard.stats.buffer_used_bytes = 0;
-            guard.stats.buffer_duration_secs = 0.0;
-            guard.stats.recording_elapsed_secs = 0;
+            guard.go_idle();
             guard.stats.last_status_message = Some(status.into());
-            if prev_mode == RecorderMode::Recording {
-                guard.recent_clips = scan_recent_clips(&guard.config.output_dir);
-            }
         }
         true
     }
@@ -341,7 +396,7 @@ fn capture_worker_loop(
         "capture starting: {} {} fps {} {} kbps",
         config.codec.label(),
         config.fps,
-        config.resolution.label(),
+        config.resolution.id(),
         config.bitrate_kbps
     ));
 
@@ -358,6 +413,57 @@ fn capture_worker_loop(
 
     diag::enter(Stage::Idle);
     diag::log("capture stopped");
+}
+
+fn refresh_library(shared: &Mutex<SharedEngine>) {
+    let Ok((dir, known)) = shared
+        .lock()
+        .map(|g| (g.config.output_dir.clone(), Arc::clone(&g.library)))
+    else {
+        return;
+    };
+    let library = Arc::new(scan_library(&dir, &known.clips));
+    if let Ok(mut guard) = shared.lock() {
+        guard.library = library;
+    }
+}
+
+/// A manual recording being written to disk.
+struct ActiveRecording<S> {
+    sink: S,
+    path: PathBuf,
+    started: Instant,
+    bytes: u64,
+}
+
+fn create_recording_file(shared: &Mutex<SharedEngine>) -> Result<(PathBuf, File), String> {
+    let dir = shared
+        .lock()
+        .map(|g| g.config.output_dir.clone())
+        .map_err(|_| "engine lock poisoned".to_string())?;
+    let path = dir.join(format!("Rhea_Rec_{}.mp4", timestamp_slug()));
+    fs::create_dir_all(&dir)
+        .and_then(|()| File::create(&path))
+        .map(|file| (path, file))
+        .map_err(|e| format!("Can't record to {}: {e}", dir.display()))
+}
+
+/// Adds the length and preview once the video itself is fully written.
+fn finish_recording<S>(
+    shared: &Mutex<SharedEngine>,
+    recording: ActiveRecording<S>,
+    close: impl FnOnce(S),
+) {
+    let duration_ms = recording.started.elapsed().as_millis() as u32;
+    close(recording.sink);
+    let thumbnail = shared.lock().ok().and_then(|g| g.thumbnail.clone());
+    if let Err(e) = append_info(&recording.path, duration_ms, thumbnail.as_deref()) {
+        diag::log(format!("recording preview could not be written: {e}"));
+    }
+    refresh_library(shared);
+    if let Ok(mut guard) = shared.lock() {
+        guard.finished_recording = Some(recording.path);
+    }
 }
 
 fn log_interval() -> Duration {
@@ -413,6 +519,7 @@ fn run_windows_worker(
     let mut session = match crate::windows_impl::WindowsCaptureSession::start(
         config.codec,
         config.gpu_preference.as_opt(),
+        config.display_id.as_deref(),
         config.resolution,
         config.fps,
         config.bitrate_kbps,
@@ -422,37 +529,26 @@ fn run_windows_worker(
         Err(err) => {
             diag::log(format!("capture could not start: {err}"));
             if let Ok(mut g) = shared.lock() {
+                g.go_idle();
                 g.stats.last_status_message = Some(err);
-                g.mode = RecorderMode::Idle;
             }
             return;
         }
     };
 
     let audio_req = crate::win_audio::AudioSessionConfig {
-        desktop_enabled: config.desktop_audio_enabled,
-        desktop_device_id: config.desktop_audio_device_id.clone(),
-        mic_enabled: config.mic_enabled,
-        mic_device_id: config.mic_device_id.clone(),
-        gains: audio_gains,
+        gains: Arc::clone(&audio_gains),
         mix_mode: config.audio_mix_mode,
     };
 
-    let mut audio_warning: Option<String> = None;
-    let audio_session = if audio_req.any_enabled() {
-        match crate::win_audio::WindowsAudioSession::start(audio_req.clone(), session_start) {
+    let (audio_session, audio_warning) =
+        match crate::win_audio::WindowsAudioSession::start(audio_req, session_start) {
             Ok(a) => {
-                audio_warning = a.warning.clone();
-                Some(a)
+                let warning = a.warning.clone();
+                (Some(a), warning)
             }
-            Err(err) => {
-                audio_warning = Some(format!("Audio off: {err}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
+            Err(err) => (None, Some(format!("Recording without sound: {err}"))),
+        };
 
     let active_audio_cfg = audio_session
         .as_ref()
@@ -502,9 +598,8 @@ fn run_windows_worker(
     let mut log_window_start = Instant::now();
     let mut log_packets = 0u32;
 
-    let mut recording: Option<RecordingSink> = None;
+    let mut recording: Option<ActiveRecording<RecordingSink>> = None;
     let mut fmp4_dims: Option<(u32, u32)> = None;
-    let mut rec_start: Option<Instant> = None;
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
     let mut audio_packets = Vec::with_capacity(32);
@@ -520,15 +615,10 @@ fn run_windows_worker(
         }
 
         if mode != RecorderMode::Recording
-            && let Some(sink) = recording.take()
+            && let Some(finished) = recording.take()
         {
-            drop(sink);
+            finish_recording(&shared, finished, drop);
             fmp4_dims = None;
-            rec_start = None;
-            let clips = scan_recent_clips(&config.output_dir);
-            if let Ok(mut g) = shared.lock() {
-                g.recent_clips = clips;
-            }
         }
 
         if let Some(audio) = audio_session.as_ref() {
@@ -540,6 +630,7 @@ fn run_windows_worker(
             match crate::windows_impl::WindowsCaptureSession::start(
                 config.codec,
                 config.gpu_preference.as_opt(),
+                config.display_id.as_deref(),
                 config.resolution,
                 config.fps,
                 config.bitrate_kbps,
@@ -549,11 +640,10 @@ fn run_windows_worker(
                     rebuild_failures = 0;
                     let new_dims = (new_s.width, new_s.height);
                     if fmp4_dims.is_some_and(|d| d != new_dims)
-                        && let Some(sink) = recording.take()
+                        && let Some(finished) = recording.take()
                     {
-                        drop(sink);
+                        finish_recording(&shared, finished, drop);
                         fmp4_dims = None;
-                        rec_start = None;
                     }
                     session_dims = new_dims;
                     if let Ok(mut g) = shared.lock() {
@@ -578,7 +668,7 @@ fn run_windows_worker(
                         g.stats.dropped_frames += 1;
                         g.stats.last_status_message = Some(err);
                         if rebuild_failures >= MAX_REBUILD_FAILURES {
-                            g.mode = RecorderMode::Idle;
+                            g.go_idle();
                         }
                     }
                     if rebuild_failures >= MAX_REBUILD_FAILURES {
@@ -595,26 +685,33 @@ fn run_windows_worker(
         };
 
         if mode == RecorderMode::Recording && recording.is_none() {
-            let _ = fs::create_dir_all(&config.output_dir);
-            let path = config
-                .output_dir
-                .join(format!("Rhea_Rec_{}.mp4", timestamp_slug()));
-            if let Ok(file) = File::create(&path) {
-                recording = Some(RecordingSink::spawn(FragmentedMp4Writer::with_audio(
-                    BufWriter::new(file),
-                    VideoTrackConfig {
-                        codec: config.codec,
-                        width: session_dims.0,
-                        height: session_dims.1,
-                        fps: active_session.fps,
-                        color: CAPTURE_COLOR,
-                    },
-                    active_audio_tracks.clone(),
-                )));
-                fmp4_dims = Some(session_dims);
-                rec_start = Some(Instant::now());
-                if let Ok(mut g) = shared.lock() {
-                    g.record_file = Some(path);
+            match create_recording_file(&shared) {
+                Ok((path, file)) => {
+                    let sink = RecordingSink::spawn(FragmentedMp4Writer::with_audio(
+                        BufWriter::new(file),
+                        VideoTrackConfig {
+                            codec: config.codec,
+                            width: session_dims.0,
+                            height: session_dims.1,
+                            fps: active_session.fps,
+                            color: CAPTURE_COLOR,
+                        },
+                        active_audio_tracks.clone(),
+                    ));
+                    recording = Some(ActiveRecording {
+                        sink,
+                        path,
+                        started: Instant::now(),
+                        bytes: 0,
+                    });
+                    fmp4_dims = Some(session_dims);
+                }
+                Err(err) => {
+                    diag::log(&err);
+                    if let Ok(mut g) = shared.lock() {
+                        g.recording_failed(err);
+                    }
+                    continue;
                 }
             }
         }
@@ -622,30 +719,39 @@ fn run_windows_worker(
         let step = active_session.step();
         let packets = active_session.take_packets();
         let skipped = active_session.take_skipped_frames();
+        let thumbnail = active_session.take_thumbnail();
         fps_frames += packets.len() as u32;
         log_packets += packets.len() as u32;
 
         diag::enter(Stage::Storing);
         let store_start = Instant::now();
-        if let Some(sink) = recording.as_ref() {
+        if let Some(rec) = recording.as_mut() {
             for pkt in packets.iter().chain(&audio_packets) {
-                sink.write(pkt);
+                rec.bytes += pkt.data.len() as u64;
+                rec.sink.write(pkt);
             }
         }
         if let Ok(mut g) = shared.lock() {
             g.stats.dropped_frames += skipped;
-            if g.mode == RecorderMode::Armed {
+            if thumbnail.is_some() {
+                g.thumbnail = thumbnail;
+            }
+            if g.stores_replay() {
                 for pkt in packets.into_iter().chain(audio_packets.drain(..)) {
                     g.ring.push(pkt);
                 }
             }
             g.stats.buffer_used_bytes = g.ring.used_bytes();
             g.stats.buffer_duration_secs = g.ring.duration_us() as f32 / 1_000_000.0;
-            if let Some(rs) = rec_start {
-                g.stats.recording_elapsed_secs = rs.elapsed().as_secs();
+            if let Some(rec) = &recording {
+                g.stats.recording_elapsed_secs = rec.started.elapsed().as_secs();
+                g.stats.recording_bytes = rec.bytes;
             }
             let elapsed = fps_window_start.elapsed();
             if elapsed >= Duration::from_secs(1) {
+                if let Some(warning) = audio_gains.take_warning() {
+                    g.stats.last_status_message = Some(warning);
+                }
                 g.stats.fps = fps_frames as f32 / elapsed.as_secs_f32();
                 fps_frames = 0;
                 fps_window_start = Instant::now();
@@ -731,19 +837,18 @@ fn run_windows_worker(
 
     diag::enter(Stage::Stopping);
     drop(audio_session);
-    if let Some(sink) = recording.take() {
-        drop(sink);
-        let clips = scan_recent_clips(&config.output_dir);
-        if let Ok(mut g) = shared.lock() {
-            g.recent_clips = clips;
-        }
+    audio_gains.clear_peaks();
+    if let Some(finished) = recording.take() {
+        finish_recording(&shared, finished, drop);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, config: RheaConfig) {
-    let mut fmp4_writer: Option<FragmentedMp4Writer<BufWriter<File>>> = None;
-    let mut rec_start: Option<Instant> = None;
+    const THUMBNAIL_INTERVAL: Duration = Duration::from_secs(2);
+
+    let mut recording: Option<ActiveRecording<FragmentedMp4Writer<BufWriter<File>>>> = None;
+    let mut last_thumbnail: Option<Instant> = None;
     let mut frame_idx = 0u64;
     let start_clock = Instant::now();
     let mut fps_window_start = Instant::now();
@@ -765,6 +870,13 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
         if mode == RecorderMode::Idle {
             break;
         }
+        if mode != RecorderMode::Recording
+            && let Some(finished) = recording.take()
+        {
+            finish_recording(&shared, finished, |writer| {
+                let _ = writer.finish();
+            });
+        }
 
         if log_window_start.elapsed() >= log_interval() {
             window.seconds = log_window_start.elapsed().as_secs_f32();
@@ -774,7 +886,7 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
         }
 
         diag::enter(Stage::Acquiring);
-        if let Some(frame) = crate::linux::capture_wayland_frame() {
+        if let Some(frame) = crate::linux::capture_wayland_frame(config.display_id.as_deref()) {
             let acquired = tick_start.elapsed();
             window.stages.acquire_us = window.stages.acquire_us.max(acquired.as_micros() as u64);
             // Keep SHM software-fallback I-PCM frames compact (640x360 aligned to 16px) so ring buffer stays fast.
@@ -805,42 +917,61 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
             frame_idx += 1;
             fps_frames += 1;
 
-            if mode == RecorderMode::Recording && fmp4_writer.is_none() {
-                let _ = fs::create_dir_all(&config.output_dir);
-                let path = config
-                    .output_dir
-                    .join(format!("Rhea_Rec_{}.mp4", timestamp_slug()));
-                if let Ok(file) = File::create(&path) {
-                    fmp4_writer = Some(FragmentedMp4Writer::new(
-                        BufWriter::new(file),
-                        VideoTrackConfig {
-                            codec: rhea_core::VideoCodec::H264,
-                            width: enc_w,
-                            height: enc_h,
-                            fps: target_fps,
-                            color: VideoColor::Unspecified,
-                        },
-                    ));
-                    rec_start = Some(Instant::now());
-                    if let Ok(mut g) = shared.lock() {
-                        g.record_file = Some(path);
+            if mode == RecorderMode::Recording && recording.is_none() {
+                match create_recording_file(&shared) {
+                    Ok((path, file)) => {
+                        let sink = FragmentedMp4Writer::new(
+                            BufWriter::new(file),
+                            VideoTrackConfig {
+                                codec: rhea_core::VideoCodec::H264,
+                                width: enc_w,
+                                height: enc_h,
+                                fps: target_fps,
+                                color: VideoColor::Unspecified,
+                            },
+                        );
+                        recording = Some(ActiveRecording {
+                            sink,
+                            path,
+                            started: Instant::now(),
+                            bytes: 0,
+                        });
+                    }
+                    Err(err) => {
+                        diag::log(&err);
+                        if let Ok(mut g) = shared.lock() {
+                            g.recording_failed(err);
+                        }
+                        continue;
                     }
                 }
             }
 
+            let thumbnail = if last_thumbnail.is_none_or(|t| t.elapsed() >= THUMBNAIL_INTERVAL) {
+                last_thumbnail = Some(Instant::now());
+                crate::thumbnail::from_bgra(&frame.bgra, frame.width, frame.height).map(Arc::new)
+            } else {
+                None
+            };
+
             if let Ok(mut g) = shared.lock() {
                 g.active_width = enc_w;
                 g.active_height = enc_h;
-                if let Some(writer) = fmp4_writer.as_mut() {
-                    let _ = writer.write_video_packet(&pkt);
+                if thumbnail.is_some() {
+                    g.thumbnail = thumbnail;
                 }
-                if g.mode == RecorderMode::Armed {
+                if let Some(rec) = recording.as_mut() {
+                    rec.bytes += pkt.data.len() as u64;
+                    let _ = rec.sink.write_video_packet(&pkt);
+                }
+                if g.stores_replay() {
                     g.ring.push(pkt);
                 }
                 g.stats.buffer_used_bytes = g.ring.used_bytes();
                 g.stats.buffer_duration_secs = g.ring.duration_us() as f32 / 1_000_000.0;
-                if let Some(rs) = rec_start {
-                    g.stats.recording_elapsed_secs = rs.elapsed().as_secs();
+                if let Some(rec) = &recording {
+                    g.stats.recording_elapsed_secs = rec.started.elapsed().as_secs();
+                    g.stats.recording_bytes = rec.bytes;
                 }
                 let elapsed = fps_window_start.elapsed();
                 if elapsed >= Duration::from_secs(1) {
@@ -868,64 +999,10 @@ fn run_linux_worker(shared: Arc<Mutex<SharedEngine>>, stop: Arc<AtomicBool>, con
     }
     diag::enter(Stage::Stopping);
 
-    if let Some(writer) = fmp4_writer.take() {
-        let _ = writer.finish();
-        if let Ok(mut g) = shared.lock() {
-            g.recent_clips = scan_recent_clips(&g.config.output_dir);
-        }
-    }
-}
-
-pub fn scan_recent_clips(dir: &Path) -> Vec<RecentClip> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<(SystemTime, RecentClip)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_mp4 = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-        if !is_mp4 {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        let size_bytes = meta.len();
-        // Estimate duration from file size @ 12 Mbps if metadata not parsed.
-        let est_secs = ((size_bytes as f32) / (1_500_000.0)).max(1.0);
-        found.push((
-            mtime,
-            RecentClip {
-                file_name,
-                path,
-                size_bytes,
-                duration_secs: est_secs,
-                timestamp_label: relative_time_label(mtime),
-            },
-        ));
-    }
-    found.sort_by_key(|a| std::cmp::Reverse(a.0));
-    found.into_iter().take(8).map(|(_, c)| c).collect()
-}
-
-fn relative_time_label(mtime: SystemTime) -> String {
-    let Ok(age) = SystemTime::now().duration_since(mtime) else {
-        return "just now".into();
-    };
-    let s = age.as_secs();
-    if s < 60 {
-        "just now".into()
-    } else if s < 3600 {
-        format!("{}m ago", s / 60)
-    } else if s < 86_400 {
-        format!("{}h ago", s / 3600)
-    } else {
-        format!("{}d ago", s / 86_400)
+    if let Some(finished) = recording.take() {
+        finish_recording(&shared, finished, |writer| {
+            let _ = writer.finish();
+        });
     }
 }
 
@@ -937,9 +1014,9 @@ mod tests {
     fn stop_for_sleep_is_noop_when_idle() {
         let mut engine = CaptureEngine::new(RheaConfig::default(), &ProbeReport::default());
         assert!(!engine.stop_for_sleep());
-        let (mode, stats, _) = engine.snapshot_ui();
-        assert_eq!(mode, RecorderMode::Idle);
-        assert_eq!(stats.last_status_message, None);
+        let ui = engine.snapshot_ui();
+        assert_eq!(ui.mode, RecorderMode::Idle);
+        assert_eq!(ui.stats.last_status_message, None);
     }
 
     #[test]
@@ -949,22 +1026,96 @@ mod tests {
             guard.mode = RecorderMode::Armed;
         }
         assert!(engine.stop_for_sleep());
-        let (mode, stats, _) = engine.snapshot_ui();
-        assert_eq!(mode, RecorderMode::Idle);
+        let ui = engine.snapshot_ui();
+        assert_eq!(ui.mode, RecorderMode::Idle);
         assert_eq!(
-            stats.last_status_message.as_deref(),
-            Some("Replay stopped before sleep")
+            ui.stats.last_status_message.as_deref(),
+            Some("Replay turned off because the computer went to sleep.")
         );
 
         if let Ok(mut guard) = engine.shared.lock() {
             guard.mode = RecorderMode::Recording;
         }
         assert!(engine.stop_for_sleep());
-        let (mode, stats, _) = engine.snapshot_ui();
-        assert_eq!(mode, RecorderMode::Idle);
+        let ui = engine.snapshot_ui();
+        assert_eq!(ui.mode, RecorderMode::Idle);
         assert_eq!(
-            stats.last_status_message.as_deref(),
-            Some("Recording saved · stopped before sleep")
+            ui.stats.last_status_message.as_deref(),
+            Some("Recording saved. It stopped because the computer went to sleep.")
+        );
+    }
+
+    fn fill_ring(engine: &CaptureEngine, seconds: u64) {
+        let bgra = vec![120u8; 64 * 64 * 4];
+        let mut guard = engine.shared.lock().unwrap();
+        guard.mode = RecorderMode::Armed;
+        guard.keep_replay = true;
+        guard.active_width = 64;
+        guard.active_height = 64;
+        for i in 0..seconds {
+            guard.ring.push(rhea_core::EncodedPacket {
+                track: rhea_core::TrackKind::Video,
+                pts_us: i * 1_000_000,
+                dts_us: i * 1_000_000,
+                duration_us: 1_000_000,
+                is_keyframe: true,
+                data: crate::h264_ipcm::encode_bgra_idr_annex_b(&bgra, 64, 64, 64, 64, i as u32)
+                    .into(),
+            });
+        }
+    }
+
+    fn engine_in_temp_dir(name: &str) -> (CaptureEngine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rhea-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = RheaConfig {
+            output_dir: dir.clone(),
+            ..RheaConfig::default()
+        };
+        (CaptureEngine::new(config, &ProbeReport::default()), dir)
+    }
+
+    #[test]
+    fn a_shorter_save_keeps_only_the_newest_seconds() {
+        let (engine, dir) = engine_in_temp_dir("partial");
+        assert!(engine.save_replay(None).is_err());
+        fill_ring(&engine, 20);
+        engine.shared.lock().unwrap().thumbnail = Some(Arc::new(Thumbnail {
+            rgb: vec![7; Thumbnail::BYTES],
+        }));
+        let path = engine.save_replay(Some(8)).unwrap();
+        let ui = engine.snapshot_ui();
+        assert_eq!(ui.library.clips[0].path, path);
+        assert_eq!(ui.library.clips[0].duration_secs, Some(8.0));
+        assert!(ui.library.clips[0].thumbnail.is_some());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn muting_and_length_changes_keep_the_replay() {
+        let (mut engine, _dir) = engine_in_temp_dir("mute");
+        fill_ring(&engine, 20);
+        let mut config = engine.shared.lock().unwrap().config.clone();
+        config.mic_enabled = !config.mic_enabled;
+        config.desktop_audio_enabled = !config.desktop_audio_enabled;
+        config.mic_device_id = Some("usb-mic".into());
+        config.replay_seconds = 60;
+        engine.update_config(config);
+        assert_eq!(engine.shared.lock().unwrap().ring.gop_count(), 20);
+        assert!(engine.worker.is_none());
+    }
+
+    #[test]
+    fn recording_failure_returns_to_the_previous_mode() {
+        let (engine, _dir) = engine_in_temp_dir("fail");
+        let mut guard = engine.shared.lock().unwrap();
+        guard.mode = RecorderMode::Recording;
+        guard.keep_replay = true;
+        guard.recording_failed("disk full".into());
+        assert_eq!(guard.mode, RecorderMode::Armed);
+        assert_eq!(
+            guard.stats.last_status_message.as_deref(),
+            Some("disk full")
         );
     }
 }

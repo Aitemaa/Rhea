@@ -632,12 +632,7 @@ fn probe_wayland_displays() -> Option<Vec<DisplayInfo>> {
             };
             DisplayInfo {
                 id: id.clone(),
-                name: format!(
-                    "{id} ({}x{} @{}Hz)",
-                    o.width,
-                    o.height,
-                    o.refresh_hz.max(60)
-                ),
+                name: id,
                 width: o.width.max(1280),
                 height: o.height.max(720),
                 refresh_hz: o.refresh_hz.max(60),
@@ -666,6 +661,7 @@ struct ScreencopyState {
     format: Option<wl_shm::Format>,
     ready: bool,
     failed: bool,
+    outputs: Vec<(WlOutput, String)>,
 }
 
 impl Drop for ScreencopyState {
@@ -748,24 +744,21 @@ fn screencopy_cb(ctx: EventCtx<ScreencopyState, ZwlrScreencopyFrameV1>) {
     }
 }
 
-/// Captures a single frame from the primary Wayland output via `zwlr_screencopy_manager_v1`.
-pub fn capture_wayland_frame() -> Option<CapturedFrame> {
+fn output_name_cb(ctx: EventCtx<ScreencopyState, WlOutput>) {
+    if let wl_output::Event::Name(name) = ctx.event
+        && let Some((_, slot)) = ctx.state.outputs.iter_mut().find(|(o, _)| *o == ctx.proxy)
+    {
+        *slot = name.to_string_lossy().into_owned();
+    }
+}
+
+/// Captures a single frame of the named Wayland output, or the first one, via `zwlr_screencopy_manager_v1`.
+pub fn capture_wayland_frame(display: Option<&str>) -> Option<CapturedFrame> {
     let mut conn = Connection::connect().ok()?;
     conn.blocking_roundtrip().ok()?;
 
     let shm: WlShm = conn.bind_singleton(1..=1).ok()?;
     let mgr: ZwlrScreencopyManagerV1 = conn.bind_singleton(1..=3).ok()?;
-
-    let mut target_output: Option<WlOutput> = None;
-    for g in conn.globals().to_vec() {
-        if g.is::<WlOutput>()
-            && let Ok(out) = g.bind(&mut conn, 1..=4)
-        {
-            target_output = Some(out);
-            break;
-        }
-    }
-    let output = target_output?;
 
     let mut state = ScreencopyState {
         shm: Some(shm),
@@ -778,7 +771,25 @@ pub fn capture_wayland_frame() -> Option<CapturedFrame> {
         format: None,
         ready: false,
         failed: false,
+        outputs: Vec::new(),
     };
+    for g in conn.globals().to_vec() {
+        if g.is::<WlOutput>()
+            && let Ok(out) = g.bind_with_cb(&mut conn, 1..=4, output_name_cb)
+        {
+            state.outputs.push((out, String::new()));
+        }
+    }
+    if display.is_some() && state.outputs.len() > 1 {
+        conn.blocking_roundtrip().ok()?;
+        conn.dispatch_events(&mut state);
+    }
+    let output = state
+        .outputs
+        .iter()
+        .find(|(_, name)| Some(name.as_str()) == display)
+        .or_else(|| state.outputs.first())
+        .map(|(out, _)| *out)?;
 
     let _registry_keep: Option<WlRegistry> = None;
     let frame = mgr.capture_output_with_cb(&mut conn, 1, output, screencopy_cb);

@@ -1,10 +1,19 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod app;
+mod chime;
 mod debug_report;
 mod theme_os;
 
 #[cfg(target_os = "linux")]
+mod desktop_linux;
+#[cfg(target_os = "linux")]
 mod linux_app;
+#[cfg(target_os = "linux")]
+mod linux_keys;
+
+#[cfg(windows)]
+mod desktop_win;
 
 #[cfg(windows)]
 mod win_app;
@@ -15,13 +24,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rhea_core::config::default_config_path;
-use rhea_core::{
-    AppState, AudioDeviceInfo, AudioDeviceKind, DisplayInfo, EncodeBackend, GpuAdapter, GpuVendor,
-    HardwareEncoderInfo, ProbeReport, RecentClip, RecorderMode, RheaConfig, ThemeMode, VideoCodec,
-    diag,
-};
+use rhea_core::{AppState, ProbeReport, RheaConfig, ThemeMode, VideoCodec, diag};
 use rhea_encode::probe_hardware;
-use rhea_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, render_screenshot_png, render_ui};
+use rhea_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Ui, demo_state, render_screenshot_png, render_ui};
 use tiny_skia::Pixmap;
 
 use crate::theme_os::detect_os_theme;
@@ -231,7 +236,7 @@ fn run_bench_startup(t0: Instant) {
     let probe = ProbeReport::default();
     let state = AppState::new(theme, config, probe);
     let mut pixmap = Pixmap::new(DEFAULT_WIDTH, DEFAULT_HEIGHT).expect("pixmap");
-    let _ = render_ui(&mut pixmap, &state, 1.0, None);
+    render_ui(&mut pixmap, &state, &mut Ui::default(), 1.0);
     let first_frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let probe_start = Instant::now();
     let report = probe_hardware();
@@ -298,172 +303,16 @@ fn run_screenshot(args: &[String]) -> Result<(), String> {
         ThemeMode::Dark
     };
 
-    // Deterministic showcase state reflecting Rhea armed with multi-GPU detection & audio selectors.
-    let mut probe = probe_hardware();
-    if probe.adapters.is_empty() || probe.encoders.is_empty() {
-        probe = demo_multi_gpu_probe();
+    let mut ui = Ui::default();
+    if shortcuts {
+        ui.show_shortcuts();
     }
-    if probe.audio_outputs.is_empty() || probe.audio_inputs.is_empty() {
-        let demo = demo_multi_gpu_probe();
-        if probe.audio_outputs.is_empty() {
-            probe.audio_outputs = demo.audio_outputs;
-        }
-        if probe.audio_inputs.is_empty() {
-            probe.audio_inputs = demo.audio_inputs;
-        }
-    }
-    let config = RheaConfig {
-        output_dir: PathBuf::from("~/Videos/Rhea"),
-        mic_enabled: true,
-        ..Default::default()
-    };
-
-    let mut state = AppState::new(theme, config, probe);
-    state.mode = RecorderMode::Armed;
-    state.stats.fps = 60.0;
-    state.stats.dropped_frames = 0;
-    state.stats.buffer_used_bytes = 38_900_000;
-    state.stats.buffer_cap_bytes = 45_000_000;
-    state.stats.buffer_duration_secs = 26.0;
-    state.recent_clips = vec![
-        RecentClip {
-            file_name: "Rhea_2026-11-24_21-12-08.mp4".into(),
-            path: PathBuf::from("~/Videos/Rhea/Rhea_2026-11-24_21-12-08.mp4"),
-            size_bytes: 42_800_000,
-            duration_secs: 30.0,
-            timestamp_label: "2m ago".into(),
-        },
-        RecentClip {
-            file_name: "Rhea_2026-11-24_20-48-19.mp4".into(),
-            path: PathBuf::from("~/Videos/Rhea/Rhea_2026-11-24_20-48-19.mp4"),
-            size_bytes: 39_400_000,
-            duration_secs: 30.0,
-            timestamp_label: "26m ago".into(),
-        },
-        RecentClip {
-            file_name: "Rhea_2026-11-24_20-15-42.mp4".into(),
-            path: PathBuf::from("~/Videos/Rhea/Rhea_2026-11-24_20-15-42.mp4"),
-            size_bytes: 21_700_000,
-            duration_secs: 15.0,
-            timestamp_label: "58m ago".into(),
-        },
-        RecentClip {
-            file_name: "Rhea_2026-11-24_19-41-05.mp4".into(),
-            path: PathBuf::from("~/Videos/Rhea/Rhea_2026-11-24_19-41-05.mp4"),
-            size_bytes: 41_100_000,
-            duration_secs: 30.0,
-            timestamp_label: "1h ago".into(),
-        },
-    ];
-    state.show_shortcuts = shortcuts;
-
-    render_screenshot_png(&state, DEFAULT_WIDTH, DEFAULT_HEIGHT, 2.0, &out_path)
-}
-
-fn demo_multi_gpu_probe() -> ProbeReport {
-    ProbeReport {
-        platform: "windows-x64".into(),
-        displays: vec![DisplayInfo {
-            id: "DISPLAY1".into(),
-            name: "DISPLAY1 (2560x1440)".into(),
-            width: 2560,
-            height: 1440,
-            refresh_hz: 165,
-            primary: true,
-            adapter_id: Some("gpu-0".into()),
-        }],
-        adapters: vec![
-            GpuAdapter {
-                id: "gpu-0".into(),
-                name: "NVIDIA GeForce RTX 4070".into(),
-                vendor: GpuVendor::Nvidia,
-                vendor_id: GpuVendor::PCI_NVIDIA,
-                device_id: 0x2786,
-                vram_mb: 12288,
-                driver: "NVENC".into(),
-                drm_render_node: None,
-                has_display_output: true,
-            },
-            GpuAdapter {
-                id: "gpu-1".into(),
-                name: "AMD Radeon RX 7800 XT".into(),
-                vendor: GpuVendor::Amd,
-                vendor_id: GpuVendor::PCI_AMD,
-                device_id: 0x747E,
-                vram_mb: 16384,
-                driver: "VCN / AMF".into(),
-                drm_render_node: None,
-                has_display_output: false,
-            },
-            GpuAdapter {
-                id: "gpu-2".into(),
-                name: "Intel Arc A770 Graphics".into(),
-                vendor: GpuVendor::Intel,
-                vendor_id: GpuVendor::PCI_INTEL,
-                device_id: 0x56A0,
-                vram_mb: 16384,
-                driver: "QuickSync / Arc".into(),
-                drm_render_node: None,
-                has_display_output: false,
-            },
-        ],
-        encoders: vec![
-            HardwareEncoderInfo {
-                name: "NVIDIA NVENC".into(),
-                vendor: GpuVendor::Nvidia,
-                backend: EncodeBackend::MediaFoundationMft,
-                codec: VideoCodec::H264,
-                adapter_id: Some("gpu-0".into()),
-                zero_copy_capable: true,
-                low_power: false,
-            },
-            HardwareEncoderInfo {
-                name: "AMD VCN / AMF".into(),
-                vendor: GpuVendor::Amd,
-                backend: EncodeBackend::MediaFoundationMft,
-                codec: VideoCodec::Hevc,
-                adapter_id: Some("gpu-1".into()),
-                zero_copy_capable: true,
-                low_power: false,
-            },
-            HardwareEncoderInfo {
-                name: "Intel Arc QuickSync".into(),
-                vendor: GpuVendor::Intel,
-                backend: EncodeBackend::MediaFoundationMft,
-                codec: VideoCodec::Av1,
-                adapter_id: Some("gpu-2".into()),
-                zero_copy_capable: true,
-                low_power: true,
-            },
-        ],
-        audio_outputs: vec![
-            AudioDeviceInfo {
-                id: "out-0".into(),
-                name: "Headphones (HyperX Cloud III)".into(),
-                kind: AudioDeviceKind::Output,
-                is_default: true,
-            },
-            AudioDeviceInfo {
-                id: "out-1".into(),
-                name: "Speakers (Realtek USB Audio)".into(),
-                kind: AudioDeviceKind::Output,
-                is_default: false,
-            },
-        ],
-        audio_inputs: vec![
-            AudioDeviceInfo {
-                id: "in-0".into(),
-                name: "Microphone (Elgato Wave:3)".into(),
-                kind: AudioDeviceKind::Input,
-                is_default: true,
-            },
-            AudioDeviceInfo {
-                id: "in-1".into(),
-                name: "Headset Mic (HyperX Cloud III)".into(),
-                kind: AudioDeviceKind::Input,
-                is_default: false,
-            },
-        ],
-        notes: vec![],
-    }
+    render_screenshot_png(
+        &demo_state(theme),
+        &mut ui,
+        DEFAULT_WIDTH,
+        DEFAULT_HEIGHT,
+        2.0,
+        &out_path,
+    )
 }
