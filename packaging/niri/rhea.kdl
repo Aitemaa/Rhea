@@ -5,7 +5,7 @@ window-rule {
     match app-id=r#"^rhea$"#
     open-floating true
     default-column-width { fixed 716; }
-    default-window-height { fixed 548; }
+    default-window-height { fixed 612; }
 }
 
 binds {

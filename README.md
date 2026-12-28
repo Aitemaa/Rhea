@@ -29,8 +29,8 @@ Named after **Rhea**, the Greek Titaness of time's flow — continuously rolling
 
 - **All modern GPUs, zero vendor lock-in:** automatically probes and prefers zero-copy hardware encode on the active display GPU across **NVIDIA NVENC**, **AMD VCN / AMF**, and **Intel Arc / Iris Xe QuickSync** (H.264, HEVC, AV1) — no NVIDIA App, no Adrenalin overlay, no FFmpeg bundled.
 - **100% anti-cheat safe by construction:** compositor-level capture (`IDXGIOutputDuplication` on Windows, `zwlr_screencopy_manager_v1` / PipeWire on Wayland) and standard `RegisterHotKey` / compositor IPC. Zero DLL injection, zero `OpenProcess` on games, zero `WH_KEYBOARD_LL` hooks, zero topmost game overlays.
-- **Instant replay ring buffer &amp; pure-Rust MP4 muxer:** keeps the last 15–120 s of compressed video &amp; audio packets in a strictly capped GOP-aligned RAM ring and flushes `faststart` `.mp4` (`moov` before `mdat`) atomically on hotkey; manual recording streams crash-safe fragmented MP4 (`fMP4`).
-- **Native Windows WASAPI audio &amp; device selectors:** captures desktop loopback audio and any Windows microphone via shared-mode WASAPI, resamples/mixes in pure Rust, and encodes 48 kHz stereo AAC-LC via Media Foundation into either **1 Track (Mix)** or **2 Tracks (MP4)** — with clickable **Desktop Output** and **Microphone** selectors right in the HUD.
+- **Instant replay ring buffer &amp; pure-Rust MP4 muxer:** keeps the last 5 s to 5 min of compressed video &amp; audio packets in a strictly capped GOP-aligned RAM ring and flushes `faststart` `.mp4` (`moov` before `mdat`) atomically on hotkey; manual recording streams crash-safe fragmented MP4 (`fMP4`).
+- **Native Windows WASAPI audio &amp; device selectors:** captures desktop loopback audio and any Windows microphone via shared-mode WASAPI, resamples/mixes in pure Rust, and encodes 48 kHz stereo AAC-LC via Media Foundation into **one mixed track** or **separate tracks** — with device pickers, volumes and live level meters, and mute buttons that never interrupt the replay.
 - **Native Windows &amp; Linux Wayland stacks:** raw `windows` Win32 + DXGI + D3D11 + WASAPI + Media Foundation on Windows; pure-Rust `wayrs-client` over `$WAYLAND_DISPLAY` (`xdg-decoration` server-side mode, fractional scale, `poll(2)` 0% idle loop, zero GUI/codec `.so` links) tested live on CachyOS + Niri.
 
 Full requirements: [docs/PRD.md](docs/PRD.md).
@@ -38,11 +38,11 @@ Full requirements: [docs/PRD.md](docs/PRD.md).
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/rhea-dark.png" alt="Rhea Reel dark theme studio deck on CachyOS + Niri with live ring-buffer monitor and capture inspector" width="84%">
+  <img src="docs/screenshots/rhea-dark.png" alt="Rhea Reel in dark theme: replay bar, save and record buttons, and saved clips with previews" width="84%">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/rhea-light.png" alt="Rhea Reel light theme studio deck with GOP ring timeline, audio channel strips, and recent clips" width="84%">
+  <img src="docs/screenshots/rhea-light.png" alt="Rhea Reel in light theme: replay bar, save and record buttons, and saved clips with previews" width="84%">
 </p>
 
 <sub>Rendered offscreen by Rhea's own renderer (<code>rhea --screenshot docs/screenshots/rhea-dark.png</code> and <code>--light</code>).</sub>
@@ -53,24 +53,41 @@ Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe)
 
 | Metric | NVIDIA App / Medal / OBS (est.) | **Rhea Win** | **Rhea Linux (Niri)** | PRD target |
 | :--- | :--- | :--- | :--- | :--- |
-| **Release binary** | 300–900 MB installed | **1.33 MiB** (1,393,664 B) | **1.29 MiB** (1,348,672 B) | ≤ 3.5 MiB |
-| **Private RAM (idle)** | 150–600 MB | **14.9 MB** (`15,248 KB` RSS) | **12.4 MB** (`12,676 KB` RSS) | ≤ 35 MB |
-| **Cold start → first frame** | 1,000–4,000 ms | **7.14 ms** (probe: 27.95 ms) | **5.14 ms** (probe: 19.84 ms) | ≤ 120 ms |
+| **Release binary** | 300–900 MB installed | **1.30 MiB** (1,368,064 B) | **1.58 MiB** (1,652,232 B) | ≤ 3.5 MiB |
+| **Private RAM (idle)** | 150–600 MB | **14.9 MB** (`15,248 KB` RSS) | **13.4 MB** (`13,484 KB` RSS) | ≤ 35 MB |
+| **Cold start → first frame** | 1,000–4,000 ms | **7.14 ms** (probe: 27.95 ms) | **5.57 ms** (probe: 29.37 ms) | ≤ 120 ms |
 | **Dynamic `.so` GUI/codec deps** | FFmpeg / Qt / CEF / Electron | Win32 / DXGI / MF only | **0** (`libc`, `libm`, `libgcc_s` only) | 0 |
 | **Idle CPU / after close** | 1–5% / persistent daemons | **0% / 0 processes** | **0% / 0 processes** | 0% / 0 |
 
 ## Shortcuts
 
-| Window Key | Global / Niri Bind | Action |
+| Window key | Global / Niri bind | Action |
 | :--- | :--- | :--- |
-| `Space` | `Alt+F8` / `rhea toggle-replay` | Start or stop instant replay buffer |
-| `S` | `Alt+F10` / `rhea save` | Save replay buffer to `faststart` `.mp4` |
-| `R` | `Alt+F9` / `rhea record` | Start or stop manual recording |
-| `M` | `Alt+M` | Toggle microphone mute |
-| `O` | — | Open saved clips folder |
-| `?` | — | Toggle keyboard shortcuts overlay |
-| `Esc` | — | Close overlay or close window |
+| `Space` | `Alt+F8` / `rhea toggle-replay` | Turn replay on or off |
+| `S` | `Alt+F10` / `rhea save` | Save the replay to an `.mp4` |
+| `R` | `Alt+F9` / `rhea record` | Start or stop recording |
+| `M` | `Alt+M` | Mute or unmute the mic |
+| `O` | — | Open the clips folder |
+| `?` / `F1` | — | Show the shortcuts page |
+| `Tab`, arrows, `Enter` | — | Reach and change every control without a mouse |
+| `Esc` | — | Go back; closes the window when nothing is being captured |
 | `Ctrl+Q` | `rhea quit` | Stop capture and exit cleanly (0 processes) |
+
+Change the global shortcuts under **Settings → Shortcuts**. On Linux they work while the window is focused, and the Niri binds below make them work everywhere.
+
+## Settings
+
+Every number can be typed, stepped with the arrow keys, or picked from the suggestions next to it.
+
+| Setting | Range |
+| :--- | :--- |
+| Bitrate | 2–80 Mbps, in steps as small as 0.1, with a suggestion for your resolution, frame rate and codec |
+| Resolution | Any height from 360p up to your display |
+| Frame rate | 15–240 fps |
+| Replay length | 5 seconds to 5 minutes |
+| Volume | 0–200% for desktop sound and mic, each with a live level meter |
+
+Changing video settings restarts capture. If that would clear the replay you have, Rhea asks first and offers to save it. Muting, volumes and audio devices change right away and never clear the replay.
 
 ## CLI
 
@@ -86,16 +103,16 @@ rhea quit                                      # IPC: clean shutdown
 rhea report                                    # write a debug report (logs, crashes, settings) and print its path
 rhea --version                                 # print version
 rhea --bench-startup                           # JSON startup + probe + RSS timings
-rhea --screenshot out.png [--light]            # offscreen 2x HiDPI PNG render
+rhea --screenshot out.png [--light] [--shortcuts]  # offscreen 2x HiDPI PNG render
 ```
 
 ## Troubleshooting
 
 Stutter, crash, or anything odd:
 
-1. Press `?` and turn on **Debug mode**.
+1. Open **Settings → General** and turn on **Debug mode**.
 2. Play until the problem happens. Save a replay of it if you can.
-3. Press `?` and click **Save report**. The `logs` folder opens with a `report-….txt` file.
+3. Go back to **Settings → General** and click **Save report**. The `logs` folder opens with a `report-….txt` file.
 
 If Rhea crashed, start it again and save the report then. `rhea report` does the same from a terminal, even when the app will not start.
 
@@ -103,7 +120,7 @@ The report starts with a diagnosis: `!encoder_behind`, `!capture_late`, `!screen
 
 Rhea always keeps a small log, with one line every 10 seconds while recording. Debug mode writes one every second and adds slow frames and system load. Logs live in `%APPDATA%\rhea\logs` on Windows and `~/.config/rhea/logs` on Linux, and old ones are removed automatically.
 
-On Linux, override auto-detected GTK theme with `RHEA_THEME=dark` or `RHEA_THEME=light`.
+Choose the theme under **Settings → General**. While it is set to System, Linux can override the detected GTK theme with `RHEA_THEME=dark` or `RHEA_THEME=light`.
 
 ## Installing & Building
 
@@ -139,7 +156,7 @@ window-rule {
     match app-id=r#"^rhea$"#
     open-floating true
     default-column-width { fixed 716; }
-    default-window-height { fixed 548; }
+    default-window-height { fixed 612; }
 }
 
 binds {

@@ -1,52 +1,14 @@
-//! Low-level `tiny-skia` + `ab_glyph` drawing helpers with embedded Archivo typography.
+//! Low-level `tiny-skia` drawing helpers.
 
-use std::sync::OnceLock;
-
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use rhea_core::Color;
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint,
+    SpreadMode, Stroke, Transform,
+};
 
-static ARCHIVO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Archivo-Regular.ttf");
-static ARCHIVO_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Archivo-Medium.ttf");
-static ARCHIVO_SEMIBOLD: &[u8] =
-    include_bytes!("../../../assets/fonts/ArchivoSemiExpanded-SemiBold.ttf");
+use crate::text::{FontWeight, rasterize, text_width};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontWeight {
-    Regular,
-    Medium,
-    SemiBold,
-}
-
-pub struct FontSet {
-    regular: FontRef<'static>,
-    medium: FontRef<'static>,
-    semibold: FontRef<'static>,
-}
-
-impl FontSet {
-    pub fn global() -> &'static Self {
-        static FONTS: OnceLock<FontSet> = OnceLock::new();
-        FONTS.get_or_init(|| Self {
-            regular: FontRef::try_from_slice(ARCHIVO_REGULAR)
-                .expect("embedded Archivo-Regular.ttf is valid"),
-            medium: FontRef::try_from_slice(ARCHIVO_MEDIUM)
-                .expect("embedded Archivo-Medium.ttf is valid"),
-            semibold: FontRef::try_from_slice(ARCHIVO_SEMIBOLD)
-                .expect("embedded ArchivoSemiExpanded-SemiBold.ttf is valid"),
-        })
-    }
-
-    pub fn get(&self, weight: FontWeight) -> &FontRef<'static> {
-        match weight {
-            FontWeight::Regular => &self.regular,
-            FontWeight::Medium => &self.medium,
-            FontWeight::SemiBold => &self.semibold,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -59,6 +21,27 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn center_y(&self) -> f32 {
+        self.y + self.h * 0.5
+    }
+
+    pub fn inset(&self, by: f32) -> Self {
+        Self::new(
+            self.x + by,
+            self.y + by,
+            self.w - 2.0 * by,
+            self.h - 2.0 * by,
+        )
+    }
+
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
@@ -67,6 +50,8 @@ impl Rect {
 pub struct Canvas<'a> {
     pub pixmap: &'a mut Pixmap,
     pub scale: f32,
+    /// Horizontal limits for text, so a long value cannot spill out of its field.
+    pub text_bounds: Option<(f32, f32)>,
 }
 
 impl<'a> Canvas<'a> {
@@ -74,6 +59,7 @@ impl<'a> Canvas<'a> {
         Self {
             pixmap,
             scale: scale.max(0.5),
+            text_bounds: None,
         }
     }
 
@@ -203,19 +189,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn measure_text(&self, text: &str, size_px: f32, weight: FontWeight) -> f32 {
-        let font = FontSet::global().get(weight);
-        let scaled = font.as_scaled(PxScale::from(size_px));
-        let mut w = 0.0f32;
-        let mut prev = None;
-        for ch in text.chars() {
-            let gid = font.glyph_id(ch);
-            if let Some(p) = prev {
-                w += scaled.kern(p, gid);
-            }
-            w += scaled.h_advance(gid);
-            prev = Some(gid);
-        }
-        w
+        text_width(text, size_px, weight)
     }
 
     pub fn draw_text(
@@ -227,115 +201,117 @@ impl<'a> Canvas<'a> {
         weight: FontWeight,
         color: Color,
     ) {
-        let font = FontSet::global().get(weight);
-        let px_size = size_px * self.scale;
-        let scaled = font.as_scaled(PxScale::from(px_size));
-        let baseline = y * self.scale + scaled.ascent();
-        let mut pen_x = x * self.scale;
-        let mut prev = None;
-
+        let k = self.scale;
         let pix_w = self.pixmap.width() as i32;
         let pix_h = self.pixmap.height() as i32;
+        let (left, right) = self.text_bounds.map_or((0, pix_w), |(l, r)| {
+            let to_px = |v: f32| ((v * k).round() as i32).clamp(0, pix_w);
+            (to_px(l), to_px(r))
+        });
         let data = self.pixmap.data_mut();
-
-        for ch in text.chars() {
-            let gid = font.glyph_id(ch);
-            if let Some(p) = prev {
-                pen_x += scaled.kern(p, gid);
-            }
-            let glyph = gid
-                .with_scale_and_position(PxScale::from(px_size), ab_glyph::point(pen_x, baseline));
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                let min_x = bounds.min.x.floor() as i32;
-                let min_y = bounds.min.y.floor() as i32;
-                outlined.draw(|gx, gy, cov| {
-                    let px = min_x + gx as i32;
-                    let py = min_y + gy as i32;
-                    if px < 0 || py < 0 || px >= pix_w || py >= pix_h {
-                        return;
+        let ink = [color.r, color.g, color.b, 255].map(u32::from);
+        rasterize(
+            text,
+            (x * k, y * k),
+            size_px * k,
+            weight,
+            |start, row, line| {
+                if row < 0 || row >= pix_h {
+                    return;
+                }
+                for (i, &coverage) in line.iter().enumerate() {
+                    let column = start + i as i32;
+                    if coverage == 0 || column < left || column >= right {
+                        continue;
                     }
-                    let alpha = (cov * (color.a as f32 / 255.0)).clamp(0.0, 1.0);
-                    if alpha <= 0.004 {
-                        return;
+                    let alpha = u32::from(coverage) * u32::from(color.a) / 255;
+                    let at = ((row * pix_w + column) * 4) as usize;
+                    // Premultiplied RGBA8.
+                    for (out, ink) in data[at..at + 4].iter_mut().zip(ink) {
+                        *out = ((ink * alpha + u32::from(*out) * (255 - alpha) + 127) / 255) as u8;
                     }
-                    let idx = ((py * pix_w + px) * 4) as usize;
-                    // tiny-skia stores premultiplied RGBA8.
-                    let inv = 1.0 - alpha;
-                    let sr = color.r as f32 * alpha;
-                    let sg = color.g as f32 * alpha;
-                    let sb = color.b as f32 * alpha;
-                    let sa = 255.0 * alpha;
-
-                    data[idx] = (sr + data[idx] as f32 * inv).min(255.0) as u8;
-                    data[idx + 1] = (sg + data[idx + 1] as f32 * inv).min(255.0) as u8;
-                    data[idx + 2] = (sb + data[idx + 2] as f32 * inv).min(255.0) as u8;
-                    data[idx + 3] = (sa + data[idx + 3] as f32 * inv).min(255.0) as u8;
-                });
-            }
-            pen_x += scaled.h_advance(gid);
-            prev = Some(gid);
-        }
+                }
+            },
+        );
     }
 
-    pub fn draw_text_centered(
-        &mut self,
+    /// Scales `image` to `r` with rounded corners, for repeated use with [`Self::draw_sprite`].
+    pub fn sprite(&self, image: &Pixmap, r: Rect, radius: f32) -> Option<Pixmap> {
+        let k = self.scale;
+        let size = |v: f32| ((v * k).round() as u32).max(1);
+        let mut sprite = Pixmap::new(size(r.w), size(r.h))?;
+        let at_origin = Rect::new(0.0, 0.0, r.w, r.h);
+        Canvas::new(&mut sprite, k).draw_image(image, at_origin, radius);
+        Some(sprite)
+    }
+
+    pub fn draw_sprite(&mut self, sprite: &Pixmap, x: f32, y: f32) {
+        self.pixmap.draw_pixmap(
+            (x * self.scale).round() as i32,
+            (y * self.scale).round() as i32,
+            sprite.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+
+    fn draw_image(&mut self, image: &Pixmap, r: Rect, radius: f32) {
+        let k = self.scale;
+        let Some(path) = rounded_rect_path(r.x * k, r.y * k, r.w * k, r.h * k, radius * k) else {
+            return;
+        };
+        let fit = Transform::from_row(
+            r.w * k / image.width() as f32,
+            0.0,
+            0.0,
+            r.h * k / image.height() as f32,
+            r.x * k,
+            r.y * k,
+        );
+        let paint = Paint {
+            shader: Pattern::new(
+                image.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                1.0,
+                fit,
+            ),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    /// Splits `text` into lines no wider than `max_w`.
+    pub fn wrap_text(
+        &self,
         text: &str,
-        rect: Rect,
+        max_w: f32,
         size_px: f32,
         weight: FontWeight,
-        color: Color,
-    ) {
-        let tw = self.measure_text(text, size_px, weight);
-        let x = rect.x + (rect.w - tw) * 0.5;
-        let y = rect.y + (rect.h - size_px * 1.12) * 0.5;
-        self.draw_text(text, x, y, size_px, weight, color);
-    }
-
-    pub fn fill_bottom_round_rect(&mut self, r: Rect, radius: f32, color: Color) {
-        let Some(path) = partial_rounded_rect_path(
-            r.x * self.scale,
-            r.y * self.scale,
-            r.w * self.scale,
-            r.h * self.scale,
-            0.0,
-            radius * self.scale,
-        ) else {
-            return;
-        };
-        let mut paint = Paint::default();
-        paint.set_color(Self::skia_color(color));
-        paint.anti_alias = true;
-        self.pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-
-    pub fn fill_top_round_rect(&mut self, r: Rect, radius: f32, color: Color) {
-        let Some(path) = partial_rounded_rect_path(
-            r.x * self.scale,
-            r.y * self.scale,
-            r.w * self.scale,
-            r.h * self.scale,
-            radius * self.scale,
-            0.0,
-        ) else {
-            return;
-        };
-        let mut paint = Paint::default();
-        paint.set_color(Self::skia_color(color));
-        paint.anti_alias = true;
-        self.pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+    ) -> Vec<String> {
+        let mut lines = vec![String::new()];
+        for word in text.split_whitespace() {
+            let Some(line) = lines.last_mut() else { break };
+            let joined = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if line.is_empty() || self.measure_text(&joined, size_px, weight) <= max_w {
+                *line = joined;
+            } else {
+                lines.push(word.to_string());
+            }
+        }
+        lines
     }
 
     pub fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: Color) {
@@ -517,49 +493,39 @@ impl<'a> Canvas<'a> {
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    partial_rounded_rect_path(x, y, w, h, r, r)
-}
-
-fn partial_rounded_rect_path(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r_top: f32,
-    r_bot: f32,
-) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let rt = r_top.min(w * 0.5).min(h * 0.5).max(0.0);
-    let rb = r_bot.min(w * 0.5).min(h * 0.5).max(0.0);
-    let kt = rt * 0.552_284_8;
-    let kb = rb * 0.552_284_8;
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let k = r * 0.552_284_8;
     let mut pb = PathBuilder::new();
-    pb.move_to(x + rt, y);
-    pb.line_to(x + w - rt, y);
-    if rt > 0.0 {
-        pb.cubic_to(x + w - rt + kt, y, x + w, y + rt - kt, x + w, y + rt);
-    }
-    pb.line_to(x + w, y + h - rb);
-    if rb > 0.0 {
-        pb.cubic_to(
-            x + w,
-            y + h - rb + kb,
-            x + w - rb + kb,
-            y + h,
-            x + w - rb,
-            y + h,
-        );
-    }
-    pb.line_to(x + rb, y + h);
-    if rb > 0.0 {
-        pb.cubic_to(x + rb - kb, y + h, x, y + h - rb + kb, x, y + h - rb);
-    }
-    pb.line_to(x, y + rt);
-    if rt > 0.0 {
-        pb.cubic_to(x, y + rt - kt, x + rt - kt, y, x + rt, y);
-    }
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapping_keeps_every_word_within_the_width() {
+        let mut pixmap = Pixmap::new(8, 8).unwrap();
+        let canvas = Canvas::new(&mut pixmap, 1.0);
+        let text = "Sharper than H.264 at the same size. Some browsers and apps can't play it.";
+        let lines = canvas.wrap_text(text, 160.0, 12.5, FontWeight::Regular);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.join(" "), text);
+        for line in lines {
+            assert!(canvas.measure_text(&line, 12.5, FontWeight::Regular) <= 160.0);
+        }
+    }
 }

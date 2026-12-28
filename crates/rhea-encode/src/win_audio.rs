@@ -4,12 +4,12 @@
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::audio_fifo::{AudioFifo, CUSHION_FRAMES};
-use crate::audio_gain::{AudioGainState, ramp_gain, soft_limit_f32_to_i16};
+use crate::audio_gain::{AudioGainState, SourceChoice, ramp_gain, soft_limit_f32_to_i16};
 use rhea_core::{AudioDeviceInfo, AudioDeviceKind, AudioMixMode, EncodedPacket, TrackKind, diag};
 use rhea_mux::{AudioCodec, AudioTrackConfig};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -49,6 +49,7 @@ const AAC_FRAME_DURATION_US: u32 = 21_333; // 1024 / 48000 s
 const AAC_FRAME_DURATION_100NS: i64 = 213_333;
 const AAC_BITRATE_BYTES_PER_SEC: u32 = 24_000; // 192 kbps stereo AAC-LC
 const WASAPI_BUFFER_100NS: i64 = 5_000_000;
+const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Enumerates active Windows WASAPI render (desktop output) and capture (microphone) endpoints.
 pub fn enumerate_windows_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
@@ -143,18 +144,8 @@ fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
 
 #[derive(Debug, Clone)]
 pub struct AudioSessionConfig {
-    pub desktop_enabled: bool,
-    pub desktop_device_id: Option<String>,
-    pub mic_enabled: bool,
-    pub mic_device_id: Option<String>,
     pub gains: Arc<AudioGainState>,
     pub mix_mode: AudioMixMode,
-}
-
-impl AudioSessionConfig {
-    pub fn any_enabled(&self) -> bool {
-        self.desktop_enabled || self.mic_enabled
-    }
 }
 
 pub struct WindowsAudioSession {
@@ -171,10 +162,6 @@ type AudioInitResult = Result<(AudioTrackConfig, Vec<TrackKind>, Option<String>)
 
 impl WindowsAudioSession {
     pub fn start(cfg: AudioSessionConfig, session_start: Instant) -> Result<Self, String> {
-        if !cfg.any_enabled() {
-            return Err("No audio sources enabled".into());
-        }
-
         let (pkt_tx, pkt_rx) = mpsc::sync_channel::<EncodedPacket>(256);
         let (init_tx, init_rx) = mpsc::channel::<AudioInitResult>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -879,6 +866,178 @@ fn extract_sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+struct SendStream(WasapiCaptureStream);
+
+// SAFETY: the WASAPI interfaces are created and used only on threads of the multithreaded COM
+// apartment, where interface pointers may move between threads.
+unsafe impl Send for SendStream {}
+
+/// One recorded sound source. Its device is only open while the source is switched on.
+struct Source {
+    flow: EDataFlow,
+    label: &'static str,
+    choice: SourceChoice,
+    stream: Option<WasapiCaptureStream>,
+    opening: Option<Receiver<Result<SendStream, String>>>,
+    retry_at: Option<Instant>,
+    warned: bool,
+    gain: f32,
+    block: [(f32, f32); AAC_FRAME_SAMPLES],
+}
+
+impl Source {
+    fn new(flow: EDataFlow, label: &'static str, choice: SourceChoice) -> Self {
+        Self {
+            flow,
+            label,
+            choice,
+            stream: None,
+            opening: None,
+            retry_at: None,
+            warned: false,
+            gain: 0.0,
+            block: [(0.0, 0.0); AAC_FRAME_SAMPLES],
+        }
+    }
+
+    fn open_now(&mut self, enumerator: &IMMDeviceEnumerator) -> Option<String> {
+        if !self.choice.enabled {
+            return None;
+        }
+        let device = self.choice.device_id.as_deref();
+        match WasapiCaptureStream::open(enumerator, self.flow, device, self.flow == eRender) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                None
+            }
+            Err(e) => {
+                self.warned = true;
+                self.retry_at = Some(Instant::now() + REOPEN_INTERVAL);
+                Some(format!("{} isn't being recorded ({e})", self.label))
+            }
+        }
+    }
+
+    /// Opens the device on a helper thread, since some headsets take over a second.
+    fn open_in_background(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let flow = self.flow;
+        let device_id = self.choice.device_id.clone();
+        self.retry_at = None;
+        self.opening = Some(rx);
+        thread::spawn(move || {
+            // SAFETY: joins the multithreaded apartment; balanced below when it succeeded.
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            // SAFETY: creating the standard device enumerator in this apartment.
+            let result = unsafe {
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            }
+            .map_err(|e| format!("MMDeviceEnumerator: {e}"))
+            .and_then(|enumerator| {
+                WasapiCaptureStream::open(&enumerator, flow, device_id.as_deref(), flow == eRender)
+            });
+            let _ = tx.send(result.map(SendStream));
+            if com_ok {
+                // SAFETY: paired with the successful `CoInitializeEx` above.
+                unsafe { CoUninitialize() };
+            }
+        });
+    }
+
+    fn choose(&mut self, choice: SourceChoice) {
+        if self.choice.device_id != choice.device_id {
+            self.stream = None;
+        }
+        if self.choice != choice {
+            self.opening = None;
+            self.retry_at = None;
+            self.warned = false;
+        }
+        self.choice = choice;
+    }
+
+    /// Collects new samples and opens, reopens or closes the device as needed.
+    fn service(&mut self, gains: &AudioGainState) {
+        match self.opening.as_ref().map(Receiver::try_recv) {
+            Some(Ok(Ok(SendStream(stream)))) => {
+                self.opening = None;
+                self.warned = false;
+                self.stream = Some(stream);
+            }
+            Some(Ok(Err(e))) => {
+                self.opening = None;
+                self.fail(gains, &e);
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.opening = None;
+                self.fail(gains, "the device did not open");
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            stream.drain_available();
+            if stream.failed {
+                self.stream = None;
+                self.fail(gains, "the device stopped working");
+            }
+        }
+        let due = self.retry_at.is_none_or(|at| Instant::now() >= at);
+        if self.choice.enabled && self.stream.is_none() && self.opening.is_none() && due {
+            self.open_in_background();
+        }
+    }
+
+    fn fail(&mut self, gains: &AudioGainState, reason: &str) {
+        self.retry_at = Some(Instant::now() + REOPEN_INTERVAL);
+        if !self.warned {
+            self.warned = true;
+            let text = format!("{} isn't being recorded ({reason})", self.label);
+            diag::log(&text);
+            gains.set_warning(text);
+        }
+    }
+
+    /// Reads the next block with volume applied, fading out before a muted device is closed.
+    /// Returns the loudest sample.
+    fn next_block(&mut self, volume: f32) -> f32 {
+        let target = if self.choice.enabled { volume } else { 0.0 };
+        let Some(stream) = self.stream.as_mut() else {
+            self.gain = target;
+            self.block.fill((0.0, 0.0));
+            return 0.0;
+        };
+        stream.fifo.pop_block(&mut self.block);
+        let mut peak = 0.0f32;
+        for (i, frame) in self.block.iter_mut().enumerate() {
+            let gain = ramp_gain(self.gain, target, i, AAC_FRAME_SAMPLES);
+            frame.0 *= gain;
+            frame.1 *= gain;
+            peak = peak.max(frame.0.abs()).max(frame.1.abs());
+        }
+        self.gain = target;
+        if !self.choice.enabled {
+            self.stream = None;
+        }
+        peak
+    }
+
+    fn take_underruns(&mut self) -> u64 {
+        self.stream.as_mut().map_or(0, |s| s.fifo.take_underruns())
+    }
+
+    fn reset(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.fifo.reset();
+        }
+    }
+}
+
+fn to_pcm(block: impl Iterator<Item = (f32, f32)>, pcm: &mut [i16]) {
+    for (out, (l, r)) in pcm.as_chunks_mut::<2>().0.iter_mut().zip(block) {
+        *out = [soft_limit_f32_to_i16(l), soft_limit_f32_to_i16(r)];
+    }
+}
+
 fn audio_worker_thread(
     cfg: AudioSessionConfig,
     session_start: Instant,
@@ -919,59 +1078,19 @@ fn audio_worker_thread(
     };
 
     let mut warnings: Vec<String> = Vec::new();
-    let mut desktop_stream = if cfg.desktop_enabled {
-        match WasapiCaptureStream::open(
-            &enumerator,
-            eRender,
-            cfg.desktop_device_id.as_deref(),
-            true,
-        ) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                warnings.push(format!("Desktop audio unavailable ({e})"));
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut mic_stream = if cfg.mic_enabled {
-        match WasapiCaptureStream::open(&enumerator, eCapture, cfg.mic_device_id.as_deref(), false)
-        {
-            Ok(s) => Some(s),
-            Err(e) => {
-                warnings.push(format!("Mic unavailable ({e})"));
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    if desktop_stream.is_none() && mic_stream.is_none() {
-        let msg = if warnings.is_empty() {
-            "No audio devices active".to_string()
-        } else {
-            warnings.join(" · ")
-        };
-        let _ = init_tx.send(Err(msg));
-        // SAFETY: paired with `MFStartup` / `CoInitializeEx`.
-        unsafe {
-            let _ = MFShutdown();
-            if com_ok {
-                CoUninitialize();
-            }
-        }
-        return;
-    }
+    let mut generation = cfg.gains.generation();
+    let sources = cfg.gains.sources();
+    let mut desktop = Source::new(eRender, "Desktop sound", sources.desktop);
+    let mut mic = Source::new(eCapture, "Your mic", sources.mic);
+    warnings.extend(desktop.open_now(&enumerator));
+    warnings.extend(mic.open_now(&enumerator));
 
     let mut primary_enc = match MfAacEncoder::new() {
         Ok(enc) => enc,
         Err(e) => {
             let _ = init_tx.send(Err(e));
-            drop(desktop_stream);
-            drop(mic_stream);
+            drop(desktop);
+            drop(mic);
             // SAFETY: paired with `MFStartup` / `CoInitializeEx`.
             unsafe {
                 let _ = MFShutdown();
@@ -983,14 +1102,11 @@ fn audio_worker_thread(
         }
     };
 
-    let mut secondary_enc = if cfg.mix_mode == AudioMixMode::DualTrack
-        && desktop_stream.is_some()
-        && mic_stream.is_some()
-    {
+    let mut secondary_enc = if cfg.mix_mode == AudioMixMode::DualTrack {
         match MfAacEncoder::new() {
             Ok(enc) => Some(enc),
             Err(e) => {
-                warnings.push(format!("Dual-track mic encoder fallback ({e})"));
+                warnings.push(format!("Recording one mixed track ({e})"));
                 None
             }
         }
@@ -998,25 +1114,10 @@ fn audio_worker_thread(
         None
     };
 
-    let active_tracks = match cfg.mix_mode {
-        AudioMixMode::SingleMixed => {
-            if desktop_stream.is_some() {
-                vec![TrackKind::AudioDesktop]
-            } else {
-                vec![TrackKind::AudioMic]
-            }
-        }
-        AudioMixMode::DualTrack => {
-            let mut t = Vec::new();
-            if desktop_stream.is_some() {
-                t.push(TrackKind::AudioDesktop);
-            }
-            if mic_stream.is_some() && (secondary_enc.is_some() || desktop_stream.is_none()) {
-                t.push(TrackKind::AudioMic);
-            }
-            t
-        }
-    };
+    let mut active_tracks = vec![TrackKind::AudioDesktop];
+    if secondary_enc.is_some() {
+        active_tracks.push(TrackKind::AudioMic);
+    }
 
     let track_cfg = primary_enc.audio_track_config();
     let warning = if warnings.is_empty() {
@@ -1026,23 +1127,21 @@ fn audio_worker_thread(
     };
     let _ = init_tx.send(Ok((track_cfg, active_tracks, warning)));
 
-    let mut prev_desktop_gain = cfg.gains.desktop_gain();
-    let mut prev_mic_gain = cfg.gains.mic_gain();
     let mut encoded_frames: u64 = 0;
 
-    let mut desk_buf = [(0.0f32, 0.0f32); AAC_FRAME_SAMPLES];
-    let mut mic_buf = [(0.0f32, 0.0f32); AAC_FRAME_SAMPLES];
     let mut pcm_a = [0i16; AAC_FRAME_SAMPLES * 2];
     let mut pcm_b = [0i16; AAC_FRAME_SAMPLES * 2];
     let mut encoded_batch = Vec::with_capacity(8);
 
     while !stop.load(Ordering::Relaxed) {
-        if let Some(s) = desktop_stream.as_mut() {
-            s.drain_available();
+        if cfg.gains.generation() != generation {
+            generation = cfg.gains.generation();
+            let sources = cfg.gains.sources();
+            desktop.choose(sources.desktop);
+            mic.choose(sources.mic);
         }
-        if let Some(s) = mic_stream.as_mut() {
-            s.drain_available();
-        }
+        desktop.service(&cfg.gains);
+        mic.service(&cfg.gains);
 
         let elapsed_ns = session_start.elapsed().as_nanos();
         let target_frames = ((elapsed_ns * TARGET_SAMPLE_RATE as u128) / 1_000_000_000u128) as u64;
@@ -1053,12 +1152,8 @@ fn audio_worker_thread(
         if target_frames > encoded_frames.saturating_add(max_lag_frames) {
             diag::log("audio jumped ahead after a pause of over 2 s");
             encoded_frames = target_frames;
-            for s in [desktop_stream.as_mut(), mic_stream.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                s.fifo.reset();
-            }
+            desktop.reset();
+            mic.reset();
         }
 
         let mut produced = 0u32;
@@ -1067,85 +1162,35 @@ fn audio_worker_thread(
             encoded_frames += AAC_FRAME_SAMPLES as u64;
             produced += 1;
 
-            if let Some(s) = desktop_stream.as_mut() {
-                s.fifo.pop_block(&mut desk_buf);
-            } else {
-                desk_buf.fill((0.0, 0.0));
-            }
-            if let Some(s) = mic_stream.as_mut() {
-                s.fifo.pop_block(&mut mic_buf);
-            } else {
-                mic_buf.fill((0.0, 0.0));
-            }
-
-            let target_desktop_gain = cfg.gains.desktop_gain();
-            let target_mic_gain = cfg.gains.mic_gain();
+            let desktop_peak = desktop.next_block(cfg.gains.desktop_gain());
+            let mic_peak = mic.next_block(cfg.gains.mic_gain());
+            cfg.gains.report_peaks(desktop_peak, mic_peak);
 
             encoded_batch.clear();
-            match cfg.mix_mode {
-                AudioMixMode::SingleMixed => {
-                    for i in 0..AAC_FRAME_SAMPLES {
-                        let dg =
-                            ramp_gain(prev_desktop_gain, target_desktop_gain, i, AAC_FRAME_SAMPLES);
-                        let mg = ramp_gain(prev_mic_gain, target_mic_gain, i, AAC_FRAME_SAMPLES);
-                        let l = desk_buf[i].0 * dg + mic_buf[i].0 * mg;
-                        let r = desk_buf[i].1 * dg + mic_buf[i].1 * mg;
-                        pcm_a[i * 2] = soft_limit_f32_to_i16(l);
-                        pcm_a[i * 2 + 1] = soft_limit_f32_to_i16(r);
-                    }
-                    let track = if desktop_stream.is_some() {
-                        TrackKind::AudioDesktop
-                    } else {
-                        TrackKind::AudioMic
-                    };
-                    primary_enc.encode_frame(&pcm_a, pts_us, track, &mut encoded_batch);
-                }
-                AudioMixMode::DualTrack => {
-                    if desktop_stream.is_some() {
-                        for i in 0..AAC_FRAME_SAMPLES {
-                            let dg = ramp_gain(
-                                prev_desktop_gain,
-                                target_desktop_gain,
-                                i,
-                                AAC_FRAME_SAMPLES,
-                            );
-                            pcm_a[i * 2] = soft_limit_f32_to_i16(desk_buf[i].0 * dg);
-                            pcm_a[i * 2 + 1] = soft_limit_f32_to_i16(desk_buf[i].1 * dg);
-                        }
-                        primary_enc.encode_frame(
-                            &pcm_a,
-                            pts_us,
-                            TrackKind::AudioDesktop,
-                            &mut encoded_batch,
-                        );
-                    }
-                    if mic_stream.is_some() {
-                        for i in 0..AAC_FRAME_SAMPLES {
-                            let mg =
-                                ramp_gain(prev_mic_gain, target_mic_gain, i, AAC_FRAME_SAMPLES);
-                            pcm_b[i * 2] = soft_limit_f32_to_i16(mic_buf[i].0 * mg);
-                            pcm_b[i * 2 + 1] = soft_limit_f32_to_i16(mic_buf[i].1 * mg);
-                        }
-                        if let Some(sec) = secondary_enc.as_mut() {
-                            sec.encode_frame(
-                                &pcm_b,
-                                pts_us,
-                                TrackKind::AudioMic,
-                                &mut encoded_batch,
-                            );
-                        } else if desktop_stream.is_none() {
-                            primary_enc.encode_frame(
-                                &pcm_b,
-                                pts_us,
-                                TrackKind::AudioMic,
-                                &mut encoded_batch,
-                            );
-                        }
-                    }
-                }
+            if let Some(secondary) = secondary_enc.as_mut() {
+                to_pcm(desktop.block.iter().copied(), &mut pcm_a);
+                to_pcm(mic.block.iter().copied(), &mut pcm_b);
+                primary_enc.encode_frame(
+                    &pcm_a,
+                    pts_us,
+                    TrackKind::AudioDesktop,
+                    &mut encoded_batch,
+                );
+                secondary.encode_frame(&pcm_b, pts_us, TrackKind::AudioMic, &mut encoded_batch);
+            } else {
+                let mixed = desktop
+                    .block
+                    .iter()
+                    .zip(&mic.block)
+                    .map(|(d, m)| (d.0 + m.0, d.1 + m.1));
+                to_pcm(mixed, &mut pcm_a);
+                primary_enc.encode_frame(
+                    &pcm_a,
+                    pts_us,
+                    TrackKind::AudioDesktop,
+                    &mut encoded_batch,
+                );
             }
-            prev_desktop_gain = target_desktop_gain;
-            prev_mic_gain = target_mic_gain;
 
             for pkt in encoded_batch.drain(..) {
                 match pkt_tx.try_send(pkt) {
@@ -1158,19 +1203,17 @@ fn audio_worker_thread(
             }
         }
 
-        for s in [desktop_stream.as_mut(), mic_stream.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            underruns.fetch_add(s.fifo.take_underruns(), Ordering::Relaxed);
-        }
+        underruns.fetch_add(
+            desktop.take_underruns() + mic.take_underruns(),
+            Ordering::Relaxed,
+        );
         thread::sleep(Duration::from_millis(8));
     }
 
     drop(secondary_enc);
     drop(primary_enc);
-    drop(mic_stream);
-    drop(desktop_stream);
+    drop(mic);
+    drop(desktop);
 
     // SAFETY: paired with `MFStartup` and `CoInitializeEx` above.
     unsafe {

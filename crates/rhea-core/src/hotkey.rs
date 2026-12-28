@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Rebindable global hotkey slots exposed in Rhea's Shortcuts & Hotkeys overlay.
+/// Global hotkeys the user can change on the Shortcuts page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeySlot {
     ToggleArm,
@@ -28,21 +28,12 @@ impl HotkeySlot {
         }
     }
 
-    pub const fn description(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::ToggleArm => "Start or stop instant replay buffer",
-            Self::SaveReplay => "Save replay buffer to faststart .mp4",
-            Self::ToggleRecord => "Start or stop manual recording",
-            Self::ToggleMic => "Toggle microphone mute",
-        }
-    }
-
-    pub const fn local_key_label(self) -> &'static str {
-        match self {
-            Self::ToggleArm => "Space",
-            Self::SaveReplay => "S",
-            Self::ToggleRecord => "R",
-            Self::ToggleMic => "M",
+            Self::ToggleArm => "Turn replay on or off",
+            Self::SaveReplay => "Save replay",
+            Self::ToggleRecord => "Start or stop recording",
+            Self::ToggleMic => "Mute or unmute mic",
         }
     }
 }

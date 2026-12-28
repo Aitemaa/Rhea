@@ -2,43 +2,36 @@
 
 use std::path::PathBuf;
 
-use crate::hotkey::{HotkeyBinding, HotkeyConfig, HotkeySlot};
-
 use crate::gpu::VideoCodec;
+use crate::hotkey::{HotkeyBinding, HotkeyConfig, HotkeySlot};
+use crate::settings::{
+    MAX_BITRATE_KBPS, MAX_FPS, MAX_REPLAY_SECONDS, MIN_BITRATE_KBPS, MIN_FPS, MIN_HEIGHT,
+    MIN_REPLAY_SECONDS,
+};
+use crate::theme::ThemeMode;
 
+/// Output size, given as a height; the width follows the display's aspect ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResolutionPreset {
-    P1080,
-    P1440,
+pub enum Resolution {
     Native,
+    Height(u32),
 }
 
-impl ResolutionPreset {
-    pub const ALL: [Self; 3] = [Self::P1080, Self::P1440, Self::Native];
-
-    pub const fn label(self) -> &'static str {
+impl Resolution {
+    pub fn id(self) -> String {
         match self {
-            Self::P1080 => "1080p",
-            Self::P1440 => "1440p",
-            Self::Native => "Native",
-        }
-    }
-
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::P1080 => "1080p",
-            Self::P1440 => "1440p",
-            Self::Native => "native",
+            Self::Native => "native".into(),
+            Self::Height(h) => format!("{h}p"),
         }
     }
 
     pub fn from_id(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "1080p" => Some(Self::P1080),
-            "1440p" => Some(Self::P1440),
-            "native" => Some(Self::Native),
-            _ => None,
+        let s = s.trim().to_ascii_lowercase();
+        if s == "native" {
+            return Some(Self::Native);
         }
+        let height: u32 = s.strip_suffix('p').unwrap_or(&s).parse().ok()?;
+        Some(Self::Height(height.clamp(MIN_HEIGHT, 8_640) & !1))
     }
 
     /// Computes even target dimensions preserving source aspect ratio.
@@ -46,13 +39,85 @@ impl ResolutionPreset {
         let src_w = src_w.max(16);
         let src_h = src_h.max(16);
         let target_h = match self {
-            Self::P1080 => 1080.min(src_h),
-            Self::P1440 => 1440.min(src_h),
+            Self::Height(h) => h.min(src_h),
             Self::Native => src_h,
         };
         let target_w = ((src_w as u64 * target_h as u64) / src_h as u64) as u32;
         // Hardware encoders require even dimensions (macroblock alignment).
         ((target_w & !1).max(16), (target_h & !1).max(16))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreference {
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Dark, Self::Light];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        let s = s.trim();
+        Self::ALL
+            .into_iter()
+            .find(|t| t.id().eq_ignore_ascii_case(s))
+    }
+
+    pub const fn resolve(self, os: ThemeMode) -> ThemeMode {
+        match self {
+            Self::System => os,
+            Self::Dark => ThemeMode::Dark,
+            Self::Light => ThemeMode::Light,
+        }
+    }
+}
+
+/// The settings that can only change by restarting capture, which empties the replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSettings {
+    pub codec: VideoCodec,
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub gpu_preference: GpuPreference,
+    pub display_id: Option<String>,
+    pub audio_mix_mode: AudioMixMode,
+}
+
+impl CaptureSettings {
+    pub const fn audio_kbps(&self) -> u32 {
+        match self.audio_mix_mode {
+            AudioMixMode::SingleMixed => 192,
+            AudioMixMode::DualTrack => 384,
+        }
+    }
+
+    /// Approximate file size of `seconds` of video with these settings.
+    pub fn estimated_bytes(&self, seconds: u32) -> u64 {
+        u64::from(self.bitrate_kbps + self.audio_kbps()) * 1000 / 8 * u64::from(seconds)
+    }
+
+    /// Memory needed to hold `seconds` of replay, with room for the newest GOP to complete.
+    pub fn replay_memory_bytes(&self, seconds: u32) -> u64 {
+        (self.estimated_bytes(seconds) * 115 / 100).max(4 * 1024 * 1024)
     }
 }
 
@@ -120,7 +185,7 @@ impl GpuPreference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RheaConfig {
     pub replay_seconds: u32,
-    pub resolution: ResolutionPreset,
+    pub resolution: Resolution,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub codec: VideoCodec,
@@ -136,6 +201,7 @@ pub struct RheaConfig {
     pub audio_mix_mode: AudioMixMode,
     pub save_chime: bool,
     pub start_armed: bool,
+    pub theme: ThemePreference,
     pub debug_mode: bool,
     pub hotkeys: HotkeyConfig,
     pub output_dir: PathBuf,
@@ -145,7 +211,7 @@ impl Default for RheaConfig {
     fn default() -> Self {
         Self {
             replay_seconds: 30,
-            resolution: ResolutionPreset::P1080,
+            resolution: Resolution::Height(1080),
             fps: 60,
             bitrate_kbps: 12_000,
             codec: VideoCodec::H264,
@@ -161,6 +227,7 @@ impl Default for RheaConfig {
             audio_mix_mode: AudioMixMode::SingleMixed,
             save_chime: true,
             start_armed: false,
+            theme: ThemePreference::System,
             debug_mode: false,
             hotkeys: HotkeyConfig::default(),
             output_dir: default_output_dir(),
@@ -169,26 +236,34 @@ impl Default for RheaConfig {
 }
 
 impl RheaConfig {
-    pub const REPLAY_CHOICES: [u32; 4] = [15, 30, 60, 120];
-    pub const BITRATE_CHOICES_KBPS: [u32; 4] = [6_000, 12_000, 20_000, 35_000];
-    pub const FPS_CHOICES: [u32; 2] = [30, 60];
     /// Maximum software recording gain percentage (100% = unity, 200% = +6 dB boost).
     pub const MAX_AUDIO_VOLUME_PCT: u8 = 200;
 
+    pub fn capture(&self) -> CaptureSettings {
+        CaptureSettings {
+            codec: self.codec,
+            resolution: self.resolution,
+            fps: self.fps,
+            bitrate_kbps: self.bitrate_kbps,
+            gpu_preference: self.gpu_preference.clone(),
+            display_id: self.display_id.clone(),
+            audio_mix_mode: self.audio_mix_mode,
+        }
+    }
+
+    pub fn set_capture(&mut self, capture: &CaptureSettings) {
+        self.codec = capture.codec;
+        self.resolution = capture.resolution;
+        self.fps = capture.fps;
+        self.bitrate_kbps = capture.bitrate_kbps;
+        self.gpu_preference = capture.gpu_preference.clone();
+        self.display_id = capture.display_id.clone();
+        self.audio_mix_mode = capture.audio_mix_mode;
+    }
+
     /// Computes strict ring-buffer byte budget from bitrate + audio + 15% GOP headroom.
     pub fn ring_budget_bytes(&self) -> usize {
-        let audio_kbps: u64 = if self.desktop_audio_enabled || self.mic_enabled {
-            match self.audio_mix_mode {
-                AudioMixMode::SingleMixed => 192,
-                AudioMixMode::DualTrack => 384,
-            }
-        } else {
-            0
-        };
-        let total_kbps = self.bitrate_kbps as u64 + audio_kbps;
-        let base_bytes = (total_kbps * 1000 / 8) * self.replay_seconds as u64;
-        // +15% so the newest GOP can complete before evicting the oldest GOP cleanly.
-        ((base_bytes * 115) / 100).max(4 * 1024 * 1024) as usize
+        self.capture().replay_memory_bytes(self.replay_seconds) as usize
     }
 
     pub fn to_toml(&self) -> String {
@@ -233,6 +308,7 @@ impl RheaConfig {
         ));
         out.push_str(&format!("save_chime = {}\n", self.save_chime));
         out.push_str(&format!("start_armed = {}\n", self.start_armed));
+        out.push_str(&format!("theme = \"{}\"\n", self.theme.id()));
         out.push_str(&format!("debug_mode = {}\n", self.debug_mode));
         out.push_str(&format!(
             "hotkey_toggle_arm = \"{}\"\n",
@@ -272,22 +348,22 @@ impl RheaConfig {
             match key {
                 "replay_seconds" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.replay_seconds = n.clamp(5, 300);
+                        cfg.replay_seconds = n.clamp(MIN_REPLAY_SECONDS, MAX_REPLAY_SECONDS);
                     }
                 }
                 "resolution" => {
-                    if let Some(r) = ResolutionPreset::from_id(&unquote(val)) {
+                    if let Some(r) = Resolution::from_id(&unquote(val)) {
                         cfg.resolution = r;
                     }
                 }
                 "fps" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.fps = if n <= 30 { 30 } else { 60 };
+                        cfg.fps = n.clamp(MIN_FPS, MAX_FPS);
                     }
                 }
                 "bitrate_kbps" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.bitrate_kbps = n.clamp(2_000, 80_000);
+                        cfg.bitrate_kbps = n.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
                     }
                 }
                 "codec" => {
@@ -353,6 +429,11 @@ impl RheaConfig {
                 "start_armed" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.start_armed = b;
+                    }
+                }
+                "theme" => {
+                    if let Some(t) = ThemePreference::from_id(&unquote(val)) {
+                        cfg.theme = t;
                     }
                 }
                 "debug_mode" => {
@@ -474,9 +555,9 @@ mod tests {
     fn config_round_trip() {
         let cfg = RheaConfig {
             replay_seconds: 60,
-            resolution: ResolutionPreset::P1440,
-            fps: 60,
-            bitrate_kbps: 20_000,
+            resolution: Resolution::Height(902),
+            fps: 144,
+            bitrate_kbps: 27_500,
             codec: VideoCodec::Hevc,
             rate_control: RateControl::Vbr,
             gpu_preference: GpuPreference::Adapter("intel-arc-0".into()),
@@ -490,6 +571,7 @@ mod tests {
             audio_mix_mode: AudioMixMode::DualTrack,
             save_chime: false,
             start_armed: true,
+            theme: ThemePreference::Light,
             debug_mode: true,
             hotkeys: HotkeyConfig {
                 toggle_arm: HotkeyBinding::parse("Ctrl+Shift+R"),
@@ -512,9 +594,31 @@ mod tests {
     }
 
     #[test]
+    fn older_config_files_still_load() {
+        let old = RheaConfig::from_toml("resolution = \"1440p\"\nfps = 60\nbitrate_kbps = 35000\n");
+        assert_eq!(old.resolution, Resolution::Height(1440));
+        assert_eq!((old.fps, old.bitrate_kbps), (60, 35_000));
+        assert_eq!(old.theme, ThemePreference::System);
+        let odd = RheaConfig::from_toml("resolution = \"banana\"\nfps = 9999\n");
+        assert_eq!(odd.resolution, Resolution::Height(1080));
+        assert_eq!(odd.fps, MAX_FPS);
+    }
+
+    #[test]
+    fn capture_settings_round_trip_through_config() {
+        let mut cfg = RheaConfig::default();
+        let mut capture = cfg.capture();
+        capture.fps = 90;
+        capture.display_id = Some("DP-2".into());
+        cfg.set_capture(&capture);
+        assert_eq!(cfg.capture(), capture);
+        assert_eq!(cfg.fps, 90);
+    }
+
+    #[test]
     fn resolution_preserves_aspect_and_even_bounds() {
-        assert_eq!(ResolutionPreset::P1080.resolve(2560, 1440), (1920, 1080));
-        assert_eq!(ResolutionPreset::P1080.resolve(3440, 1440), (2580, 1080));
-        assert_eq!(ResolutionPreset::Native.resolve(1921, 1081), (1920, 1080));
+        assert_eq!(Resolution::Height(1080).resolve(2560, 1440), (1920, 1080));
+        assert_eq!(Resolution::Height(1080).resolve(3440, 1440), (2580, 1080));
+        assert_eq!(Resolution::Native.resolve(1921, 1081), (1920, 1080));
     }
 }

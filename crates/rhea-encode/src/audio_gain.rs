@@ -1,25 +1,119 @@
-//! Lock-free live software recording gain state and soft-knee PCM conversion.
+//! Live audio controls shared with the capture thread, and soft-knee PCM conversion.
 //!
-//! Adjusts captured desktop and microphone levels purely inside Rhea's encoding pipeline
-//! without touching OS mixer or hardware microphone settings.
+//! Volumes, mutes and device choices change purely inside Rhea's encoding pipeline, without
+//! touching OS mixer settings and without restarting capture.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use rhea_core::RheaConfig;
 
-/// Shared live recording volume percentages (`0..=200`, where `100` is unity gain).
+const PEAK_FALLOFF: f32 = 0.8;
+
+/// Whether a sound source is recorded, and from which device (`None` follows the system default).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceChoice {
+    pub enabled: bool,
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioSources {
+    pub desktop: SourceChoice,
+    pub mic: SourceChoice,
+}
+
+impl AudioSources {
+    pub fn from_config(config: &RheaConfig) -> Self {
+        Self {
+            desktop: SourceChoice {
+                enabled: config.desktop_audio_enabled,
+                device_id: config.desktop_audio_device_id.clone(),
+            },
+            mic: SourceChoice {
+                enabled: config.mic_enabled,
+                device_id: config.mic_device_id.clone(),
+            },
+        }
+    }
+}
+
+/// Everything about sound that can change while capture keeps running.
 #[derive(Debug)]
 pub struct AudioGainState {
     desktop_pct: AtomicU8,
     mic_pct: AtomicU8,
+    desktop_peak: AtomicU32,
+    mic_peak: AtomicU32,
+    sources: Mutex<AudioSources>,
+    generation: AtomicU32,
+    warning: Mutex<Option<String>>,
 }
 
 impl AudioGainState {
-    pub fn new(desktop_pct: u8, mic_pct: u8) -> Self {
-        Self {
-            desktop_pct: AtomicU8::new(desktop_pct.min(RheaConfig::MAX_AUDIO_VOLUME_PCT)),
-            mic_pct: AtomicU8::new(mic_pct.min(RheaConfig::MAX_AUDIO_VOLUME_PCT)),
+    pub fn new(config: &RheaConfig) -> Self {
+        let state = Self {
+            desktop_pct: AtomicU8::new(0),
+            mic_pct: AtomicU8::new(0),
+            desktop_peak: AtomicU32::new(0),
+            mic_peak: AtomicU32::new(0),
+            sources: Mutex::new(AudioSources::from_config(config)),
+            generation: AtomicU32::new(0),
+            warning: Mutex::new(None),
+        };
+        state.set(config.desktop_volume_pct, config.mic_volume_pct);
+        state
+    }
+
+    pub fn update(&self, config: &RheaConfig) {
+        self.set(config.desktop_volume_pct, config.mic_volume_pct);
+        let wanted = AudioSources::from_config(config);
+        if let Ok(mut sources) = self.sources.lock()
+            && *sources != wanted
+        {
+            *sources = wanted;
+            self.generation.fetch_add(1, Ordering::Release);
         }
+    }
+
+    pub fn sources(&self) -> AudioSources {
+        self.sources.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Changes whenever [`Self::sources`] does, so the audio thread can check cheaply.
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn set_warning(&self, text: String) {
+        if let Ok(mut warning) = self.warning.lock() {
+            *warning = Some(text);
+        }
+    }
+
+    pub fn take_warning(&self) -> Option<String> {
+        self.warning.lock().ok()?.take()
+    }
+
+    pub fn report_peaks(&self, desktop: f32, mic: f32) {
+        for (slot, peak) in [(&self.desktop_peak, desktop), (&self.mic_peak, mic)] {
+            let held = f32::from_bits(slot.load(Ordering::Relaxed)) * PEAK_FALLOFF;
+            slot.store(peak.max(held).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn clear_peaks(&self) {
+        self.desktop_peak.store(0, Ordering::Relaxed);
+        self.mic_peak.store(0, Ordering::Relaxed);
+    }
+
+    /// Desktop and microphone peaks, `0.0..=1.0`.
+    pub fn peaks(&self) -> (f32, f32) {
+        let read = |slot: &AtomicU32| {
+            let peak = f32::from_bits(slot.load(Ordering::Relaxed));
+            if peak < 0.001 { 0.0 } else { peak.min(1.0) }
+        };
+        (read(&self.desktop_peak), read(&self.mic_peak))
     }
 
     pub fn set(&self, desktop_pct: u8, mic_pct: u8) {
@@ -91,7 +185,11 @@ mod tests {
 
     #[test]
     fn gain_state_clamps_and_updates_live() {
-        let gains = AudioGainState::new(90, 250);
+        let gains = AudioGainState::new(&RheaConfig {
+            desktop_volume_pct: 90,
+            mic_volume_pct: 250,
+            ..RheaConfig::default()
+        });
         assert_eq!(gains.desktop_pct(), 90);
         assert_eq!(gains.mic_pct(), RheaConfig::MAX_AUDIO_VOLUME_PCT);
         assert!((gains.desktop_gain() - 0.9).abs() < 1e-6);
@@ -101,6 +199,35 @@ mod tests {
         assert_eq!(gains.desktop_pct(), 0);
         assert_eq!(gains.mic_pct(), 145);
         assert!((gains.mic_gain() - 1.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_source_changes_bump_the_generation() {
+        let mut config = RheaConfig::default();
+        let gains = AudioGainState::new(&config);
+        let start = gains.generation();
+        config.desktop_volume_pct = 40;
+        gains.update(&config);
+        assert_eq!(gains.generation(), start);
+        config.mic_enabled = true;
+        gains.update(&config);
+        assert_ne!(gains.generation(), start);
+        assert!(gains.sources().mic.enabled);
+    }
+
+    #[test]
+    fn peaks_rise_at_once_and_fall_gradually() {
+        let gains = AudioGainState::new(&RheaConfig::default());
+        gains.report_peaks(0.9, 0.0);
+        assert_eq!(gains.peaks(), (0.9, 0.0));
+        gains.report_peaks(0.0, 1.7);
+        let (desktop, mic) = gains.peaks();
+        assert!(desktop > 0.5 && desktop < 0.9);
+        assert_eq!(mic, 1.0);
+        for _ in 0..60 {
+            gains.report_peaks(0.0, 0.0);
+        }
+        assert_eq!(gains.peaks(), (0.0, 0.0));
     }
 
     #[test]

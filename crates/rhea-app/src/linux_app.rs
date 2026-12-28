@@ -1,27 +1,28 @@
-//! Native pure-Rust Linux Wayland / Niri window, `poll(2)` idle loop, and Unix socket IPC.
+//! The Wayland window, its `poll(2)` loop and the control socket.
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use rhea_core::config::default_config_path;
-use rhea_core::{
-    AppState, HotkeyBinding, HotkeyKey, HotkeyModifiers, HotkeySlot, RecorderMode, RheaConfig,
-    ThemeMode, UiAction, diag,
+use rhea_core::{HotkeyKey, HotkeyModifiers, RecorderMode, RheaConfig, ThemeMode, UiAction};
+use rhea_encode::probe_hardware;
+use rhea_ui::{
+    Cursor, DEFAULT_HEIGHT, DEFAULT_WIDTH, InputEvent, Key, MIN_HEIGHT, MIN_WIDTH, Mods, render_ui,
 };
-use rhea_encode::{CaptureEngine, probe_hardware};
-use rhea_ui::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FrameLayout, SliderKind, render_ui};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use tiny_skia::Pixmap;
 use wayrs_client::protocol::{
-    WlBuffer, WlCompositor, WlKeyboard, WlPointer, WlSeat, WlShm, WlShmPool, WlSurface,
-    wl_keyboard, wl_pointer, wl_seat, wl_shm,
+    WlBuffer, WlCompositor, WlDataDevice, WlDataDeviceManager, WlDataSource, WlKeyboard, WlPointer,
+    WlSeat, WlShm, WlShmPool, WlSurface, wl_data_source, wl_keyboard, wl_pointer, wl_seat, wl_shm,
 };
 use wayrs_client::{Connection, EventCtx, IoMode};
 use wayrs_protocols::cursor_shape_v1::{
@@ -36,7 +37,12 @@ use wayrs_protocols::xdg_decoration_unstable_v1::{
 };
 use wayrs_protocols::xdg_shell::{XdgSurface, XdgToplevel, XdgWmBase, xdg_surface, xdg_toplevel};
 
-use crate::debug_report;
+use crate::app::{App, CapturePress, Effect};
+use crate::desktop_linux::{DESKTOP, file_uri};
+use crate::linux_keys::{Keymap, Level};
+
+const URI_LIST: &std::ffi::CStr = c"text/uri-list";
+const GNOME_FILES: &std::ffi::CStr = c"x-special/gnome-copied-files";
 
 pub fn ipc_socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -81,22 +87,38 @@ impl Drop for ShmSlot {
     }
 }
 
+/// Copied files, offered to other apps for as long as this window owns the clipboard.
+struct Clipboard {
+    manager: WlDataDeviceManager,
+    device: WlDataDevice,
+    uri: String,
+}
+
+struct KeyRepeat {
+    code: u32,
+    next: Instant,
+}
+
 struct WaylandApp {
-    state: AppState,
-    engine: CaptureEngine,
-    layout: FrameLayout,
+    app: App,
     logical_w: u32,
     logical_h: u32,
     scale_120: u32,
     configured: bool,
-    dirty: bool,
     should_quit: bool,
-    hover: Option<(f32, f32)>,
-    active_slider: Option<SliderKind>,
-    ctrl_held: bool,
-    shift_held: bool,
-    alt_held: bool,
-    super_held: bool,
+    keymap: Keymap,
+    level: Level,
+    mods: HotkeyModifiers,
+    repeat: Option<KeyRepeat>,
+    /// Delay before a held key repeats, and the time between repeats.
+    repeat_timing: Option<(Duration, Duration)>,
+    has_keyboard: bool,
+    /// The latest click or key press, which the compositor wants to see when copying.
+    input_serial: u32,
+    pointer_serial: u32,
+    cursor: Option<Cursor>,
+    fine_scroll: bool,
+    clipboard: Option<Clipboard>,
     shm: WlShm,
     surface: WlSurface,
     viewport: Option<WpViewport>,
@@ -110,176 +132,62 @@ impl WaylandApp {
         (self.scale_120 as f32 / 120.0).clamp(1.0, 4.0)
     }
 
-    fn save_config(&self) {
-        let path = default_config_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, self.state.config.to_toml());
+    fn input(&mut self, conn: &mut Connection<Self>, event: InputEvent) {
+        self.app.input(event);
+        self.after_event(conn);
     }
 
-    fn apply_slider_volume(&mut self, kind: SliderKind, pct: u8, persist: bool) {
-        let clamped = pct.min(RheaConfig::MAX_AUDIO_VOLUME_PCT);
-        let changed = match kind {
-            SliderKind::DesktopVolume => self.state.config.desktop_volume_pct != clamped,
-            SliderKind::MicVolume => self.state.config.mic_volume_pct != clamped,
+    fn after_event(&mut self, conn: &mut Connection<Self>) {
+        for effect in self.app.take_effects() {
+            match effect {
+                Effect::CopyFile(path) => self.copy_file(conn, file_uri(&path)),
+                Effect::Quit => self.should_quit = true,
+                Effect::HotkeysChanged | Effect::ThemeChanged => {}
+            }
+        }
+        let cursor = self.app.ui.cursor();
+        if self.cursor != Some(cursor)
+            && let Some(device) = self.cursor_shape
+        {
+            use wp_cursor_shape_device_v1::Shape;
+            let shape = match cursor {
+                Cursor::Arrow => Shape::Default,
+                Cursor::Text => Shape::Text,
+                Cursor::ResizeHorizontal => Shape::EwResize,
+            };
+            device.set_shape(conn, self.pointer_serial, shape);
+            self.cursor = Some(cursor);
+        }
+    }
+
+    fn copy_file(&mut self, conn: &mut Connection<Self>, uri: String) {
+        let serial = self.input_serial;
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            self.app
+                .report("The clip could not be copied: this desktop has no clipboard.");
+            return;
         };
-        if changed {
-            self.state.apply_action(kind.action(clamped));
-            self.engine.set_audio_volumes(
-                self.state.config.desktop_volume_pct,
-                self.state.config.mic_volume_pct,
-            );
-            if persist {
-                self.save_config();
-            }
-            self.dirty = true;
-        } else if persist {
-            self.save_config();
-        }
-    }
-
-    fn step_slider_volume(&mut self, kind: SliderKind, delta: i16) {
-        let cur = match kind {
-            SliderKind::DesktopVolume => self.state.config.desktop_volume_pct as i16,
-            SliderKind::MicVolume => self.state.config.mic_volume_pct as i16,
-        };
-        let next = (cur + delta).clamp(0, RheaConfig::MAX_AUDIO_VOLUME_PCT as i16) as u8;
-        self.apply_slider_volume(kind, next, true);
-    }
-
-    fn handle_action(&mut self, action: UiAction) {
-        match action {
-            UiAction::ToggleArm => {
-                let next = if self.state.mode == RecorderMode::Armed {
-                    RecorderMode::Idle
-                } else {
-                    RecorderMode::Armed
-                };
-                self.engine.set_mode(next);
-                self.state.mode = next;
-                self.dirty = true;
-            }
-            UiAction::SaveReplay => {
-                match self.engine.save_replay() {
-                    Ok(path) => {
-                        self.state.stats.last_status_message = Some(format!(
-                            "Saved {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => {
-                        self.state.stats.last_status_message = Some(e);
-                    }
-                }
-                self.sync_from_engine();
-                self.dirty = true;
-            }
-            UiAction::ToggleRecord => {
-                let next = if self.state.mode == RecorderMode::Recording {
-                    RecorderMode::Idle
-                } else {
-                    RecorderMode::Recording
-                };
-                self.engine.set_mode(next);
-                self.state.mode = next;
-                self.dirty = true;
-            }
-            UiAction::OpenClipsFolder => {
-                let _ = std::fs::create_dir_all(&self.state.config.output_dir);
-                open_path_linux(&self.state.config.output_dir);
-            }
-            UiAction::SaveDebugReport => {
-                self.state.apply_action(UiAction::SaveDebugReport);
-                self.state.stats.last_status_message = Some(
-                    match debug_report::save(&self.state.config, &self.state.probe) {
-                        Ok(path) => {
-                            open_path_linux(&debug_report::log_dir());
-                            format!(
-                                "Saved {}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            )
-                        }
-                        Err(e) => e,
-                    },
-                );
-                self.dirty = true;
-            }
-            UiAction::OpenClip(idx) => {
-                if let Some(clip) = self.state.recent_clips.get(idx) {
-                    open_path_linux(&clip.path);
-                }
-            }
-            UiAction::DeleteClip(idx) => {
-                if let Some(clip) = self.state.recent_clips.get(idx).cloned() {
-                    let _ = std::fs::remove_file(&clip.path);
-                    self.state.recent_clips =
-                        rhea_encode::scan_recent_clips(&self.state.config.output_dir);
-                    self.dirty = true;
-                }
-            }
-            UiAction::SetDesktopVolumePct(pct) => {
-                self.apply_slider_volume(SliderKind::DesktopVolume, pct, true);
-            }
-            UiAction::SetMicVolumePct(pct) => {
-                self.apply_slider_volume(SliderKind::MicVolume, pct, true);
-            }
-            UiAction::StartHotkeyCapture(slot) => {
-                self.state.apply_action(UiAction::StartHotkeyCapture(slot));
-                self.dirty = true;
-            }
-            UiAction::CancelHotkeyCapture => {
-                if self.state.recording_hotkey.is_some() || self.state.hotkey_error.is_some() {
-                    self.state.apply_action(UiAction::CancelHotkeyCapture);
-                    self.dirty = true;
-                }
-            }
-            UiAction::SetHotkey(slot, binding) => {
-                self.state.apply_action(UiAction::SetHotkey(slot, binding));
-                self.save_config();
-                self.dirty = true;
-            }
-            UiAction::ResetHotkeys => {
-                self.state.apply_action(UiAction::ResetHotkeys);
-                self.save_config();
-                self.dirty = true;
-            }
-            UiAction::Quit => {
-                self.engine.shutdown();
-                self.should_quit = true;
-            }
-            other => {
-                self.state.apply_action(other);
-                diag::set_debug(self.state.config.debug_mode);
-                self.engine.update_config(self.state.config.clone());
-                self.save_config();
-                self.dirty = true;
-            }
-        }
-    }
-
-    fn sync_from_engine(&mut self) {
-        let (mode, stats, clips) = self.engine.snapshot_ui();
-        self.state.mode = mode;
-        self.state.stats.fps = stats.fps;
-        self.state.stats.dropped_frames = stats.dropped_frames;
-        self.state.stats.buffer_used_bytes = stats.buffer_used_bytes;
-        self.state.stats.buffer_cap_bytes = stats.buffer_cap_bytes;
-        self.state.stats.buffer_duration_secs = stats.buffer_duration_secs;
-        self.state.stats.recording_elapsed_secs = stats.recording_elapsed_secs;
-        if stats.last_status_message.is_some() {
-            self.state.stats.last_status_message = stats.last_status_message;
-        }
-        self.state.recent_clips = clips;
+        clipboard.uri = uri;
+        let source = clipboard
+            .manager
+            .create_data_source_with_cb(conn, data_source_cb);
+        source.offer(conn, URI_LIST.to_owned());
+        source.offer(conn, GNOME_FILES.to_owned());
+        clipboard.device.set_selection(conn, Some(source), serial);
     }
 
     fn render_and_commit(&mut self, conn: &mut Connection<Self>) {
-        if !self.configured {
-            return;
-        }
         let scale = self.scale();
         let phys_w = ((self.logical_w as f32 * scale).round() as u32).max(1);
         let phys_h = ((self.logical_h as f32 * scale).round() as u32).max(1);
+
+        let Some(slot_idx) = self
+            .slots
+            .iter()
+            .position(|slot| slot.as_ref().is_none_or(|s| !s.busy))
+        else {
+            return;
+        };
 
         let needs_alloc = self
             .pixmap
@@ -291,15 +199,7 @@ impl WaylandApp {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-
-        self.layout = render_ui(pixmap, &self.state, scale, self.hover);
-
-        // Pick a free double-buffer SHM slot.
-        let slot_idx = if self.slots[0].as_ref().is_none_or(|s| !s.busy) {
-            0
-        } else {
-            1
-        };
+        render_ui(pixmap, &self.app.state, &mut self.app.ui, scale);
 
         let need_slot = self.slots[slot_idx]
             .as_ref()
@@ -309,31 +209,21 @@ impl WaylandApp {
                 old.buffer.destroy(conn);
                 old.pool.destroy(conn);
             }
-            if let Some(new_slot) = alloc_shm_slot(conn, self.shm, phys_w, phys_h, slot_idx) {
-                self.slots[slot_idx] = Some(new_slot);
-            } else {
-                return;
-            }
+            self.slots[slot_idx] = alloc_shm_slot(conn, self.shm, phys_w, phys_h, slot_idx);
         }
-
         let Some(slot) = self.slots[slot_idx].as_mut() else {
             return;
         };
 
-        // Convert premultiplied RGBA8 -> premultiplied BGRA8 (Wayland Argb8888 little-endian).
-        let src = pixmap.data();
         // SAFETY: `slot.ptr` is mapped for `slot.len` bytes == `phys_w * phys_h * 4`.
         let dst = unsafe { std::slice::from_raw_parts_mut(slot.ptr.cast::<u8>(), slot.len) };
         for (d, s) in dst
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(src.as_chunks::<4>().0.iter())
+            .zip(pixmap.data().as_chunks::<4>().0.iter())
         {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
+            *d = [s[2], s[1], s[0], s[3]];
         }
 
         slot.busy = true;
@@ -346,7 +236,76 @@ impl WaylandApp {
         self.surface
             .damage_buffer(conn, 0, 0, phys_w as i32, phys_h as i32);
         self.surface.commit(conn);
-        self.dirty = false;
+        self.app.dirty = false;
+    }
+
+    fn press_key(&mut self, conn: &mut Connection<Self>, code: u32, repeated: bool) {
+        let Some(hotkey) = self.capture_or_hotkey(code) else {
+            self.after_event(conn);
+            return;
+        };
+        if let Some(action) = hotkey {
+            if !repeated {
+                self.app.act(action);
+            }
+            self.after_event(conn);
+            return;
+        }
+        let mods = Mods {
+            ctrl: self.mods.ctrl,
+            shift: self.mods.shift,
+            other: self.mods.alt || self.mods.win,
+        };
+        if let Some(key) = self.keymap.key(code, self.level) {
+            self.app.key(key, mods, repeated);
+            self.after_event(conn);
+        }
+        if !self.mods.ctrl
+            && !mods.other
+            && let Some(ch) = self.keymap.char_for(code, self.level)
+        {
+            self.input(conn, InputEvent::Text(ch));
+        }
+    }
+
+    /// `None` when a shortcut is being recorded, else the action this key is a shortcut for.
+    fn capture_or_hotkey(&mut self, code: u32) -> Option<Option<UiAction>> {
+        let key = HotkeyKey::from_linux_evdev(code);
+        if self.app.state.recording_hotkey.is_some() {
+            let press = match self.keymap.key(code, self.level) {
+                Some(Key::Escape) => Some(CapturePress::Cancel),
+                Some(Key::Backspace | Key::Delete) if self.mods.is_empty() => {
+                    Some(CapturePress::Erase)
+                }
+                _ => key
+                    .filter(|_| !is_modifier_evdev(code))
+                    .map(|key| CapturePress::Key(key, self.mods)),
+            };
+            if let Some(press) = press {
+                self.app.capture_key(press);
+            }
+            return None;
+        }
+        let slot = key.and_then(|key| self.app.state.config.hotkeys.matching_slot(key, self.mods));
+        Some(slot.map(App::slot_action))
+    }
+}
+
+fn data_source_cb(ctx: EventCtx<WaylandApp, WlDataSource>) {
+    match ctx.event {
+        wl_data_source::Event::Send(request) => {
+            let Some(clipboard) = &ctx.state.clipboard else {
+                return;
+            };
+            let text = if request.mime_type.as_c_str() == GNOME_FILES {
+                format!("copy\n{}", clipboard.uri)
+            } else {
+                format!("{}\r\n", clipboard.uri)
+            };
+            let _ = File::from(request.fd).write_all(text.as_bytes());
+        }
+        wl_data_source::Event::Cancelled => ctx.proxy.destroy(ctx.conn),
+        _ => {}
     }
 }
 
@@ -398,20 +357,6 @@ fn alloc_shm_slot(
     })
 }
 
-fn open_path_linux(path: &Path) {
-    let path = path.to_path_buf();
-    // Launch and reap `xdg-open` on a detached thread with null stdio so opening a clip
-    // or folder never blocks the Wayland loop or leaves zombie child processes.
-    std::thread::spawn(move || {
-        let _ = Command::new("xdg-open")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    });
-}
-
 pub fn run_linux_gui(
     theme: ThemeMode,
     config: RheaConfig,
@@ -443,7 +388,7 @@ pub fn run_linux_gui(
     let xdg_toplevel = xdg_surface.get_toplevel_with_cb(&mut conn, xdg_toplevel_cb);
     xdg_toplevel.set_app_id(&mut conn, c"rhea".to_owned());
     xdg_toplevel.set_title(&mut conn, c"Rhea Reel".to_owned());
-    xdg_toplevel.set_min_size(&mut conn, 660, 560);
+    xdg_toplevel.set_min_size(&mut conn, MIN_WIDTH as i32, MIN_HEIGHT as i32);
 
     // Request Server-Side Decorations so Niri (`prefer-no-csd`) tiles/floats Rhea cleanly.
     if let Ok(deco_mgr) = conn.bind_singleton::<ZxdgDecorationManagerV1>(1..=1) {
@@ -462,7 +407,15 @@ pub fn run_linux_gui(
 
     let cursor_mgr = conn.bind_singleton::<WpCursorShapeManagerV1>(1..=1).ok();
     let mut cursor_shape = None;
+    let mut clipboard = None;
     if let Ok(seat) = conn.bind_singleton::<WlSeat>(1..=9) {
+        if let Ok(manager) = conn.bind_singleton::<WlDataDeviceManager>(1..=3) {
+            clipboard = Some(Clipboard {
+                manager,
+                device: manager.get_data_device(&mut conn, seat),
+                uri: String::new(),
+            });
+        }
         conn.set_callback_for(seat, seat_cb);
         let pointer = seat.get_pointer_with_cb(&mut conn, pointer_cb);
         if let Some(cm) = cursor_mgr {
@@ -472,15 +425,16 @@ pub fn run_linux_gui(
 
     surface.commit(&mut conn);
 
-    // Probe GPUs (NVIDIA Vulkan Video / AMD RADV & VA-API / Intel Arc ANV & VA-API).
-    let probe = probe_hardware();
-    let mut engine = CaptureEngine::new(config.clone(), &probe);
-    let mut state = AppState::new(theme, config, probe);
-    state.previous_run_crashed = previous_run_crashed;
-    state.recent_clips = rhea_encode::scan_recent_clips(&state.config.output_dir);
-    if start_minimized || state.config.start_armed {
-        engine.set_mode(RecorderMode::Armed);
-        state.mode = RecorderMode::Armed;
+    let (mut wake_rx, wake_tx) = UnixStream::pair().map_err(|e| format!("wake-up socket: {e}"))?;
+    let _ = wake_rx.set_nonblocking(true);
+    let _ = wake_tx.set_nonblocking(true);
+    let wake = Arc::new(move || {
+        let _ = (&wake_tx).write_all(&[1]);
+    });
+    let mut shared = App::new(theme, config, probe_hardware(), DESKTOP, wake);
+    shared.state.previous_run_crashed = previous_run_crashed;
+    if start_minimized || shared.state.config.start_armed {
+        shared.set_mode(RecorderMode::Armed);
     }
 
     // Bind single-instance Unix socket IPC (`$XDG_RUNTIME_DIR/rhea.sock`).
@@ -492,21 +446,23 @@ pub fn run_linux_gui(
     }
 
     let mut app = WaylandApp {
-        state,
-        engine,
-        layout: FrameLayout::default(),
+        app: shared,
         logical_w: DEFAULT_WIDTH,
         logical_h: DEFAULT_HEIGHT,
         scale_120: 120,
         configured: false,
-        dirty: true,
         should_quit: false,
-        hover: None,
-        active_slider: None,
-        ctrl_held: false,
-        shift_held: false,
-        alt_held: false,
-        super_held: false,
+        keymap: Keymap::default(),
+        level: Level::default(),
+        mods: HotkeyModifiers::NONE,
+        repeat: None,
+        repeat_timing: None,
+        has_keyboard: false,
+        input_serial: 0,
+        pointer_serial: 0,
+        cursor: None,
+        fine_scroll: false,
+        clipboard,
         shm,
         surface,
         viewport,
@@ -518,32 +474,42 @@ pub fn run_linux_gui(
     let _ = conn.flush(IoMode::Blocking);
 
     while !app.should_quit {
-        if app.dirty && app.configured {
+        if app.app.dirty && app.configured {
             app.render_and_commit(&mut conn);
-            let _ = conn.flush(IoMode::Blocking);
         }
+        let _ = conn.flush(IoMode::Blocking);
 
-        // 0% idle CPU when disarmed (infinite poll timeout); 250 ms telemetry refresh when armed/recording.
-        let timeout = if app.state.mode.is_active() {
-            Some(Timespec {
-                tv_sec: 0,
-                tv_nsec: 250_000_000,
-            })
-        } else {
-            None
-        };
+        let now = Instant::now();
+        let repeat_in = app
+            .repeat
+            .as_ref()
+            .map(|r| r.next.saturating_duration_since(now));
+        let timeout = [app.app.next_wakeup(now), repeat_in]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|d| Timespec {
+                tv_sec: d.as_secs() as i64,
+                tv_nsec: i64::from(d.subsec_nanos()) + 1_000_000 * i64::from(d.is_zero()),
+            });
 
         // SAFETY: `conn` stays alive and open for the entire `poll` call below.
         let wl_fd = unsafe { BorrowedFd::borrow_raw(conn.as_raw_fd()) };
-        let mut fds = Vec::with_capacity(2);
-        fds.push(PollFd::new(&wl_fd, PollFlags::IN));
+        let mut fds = vec![
+            PollFd::new(&wl_fd, PollFlags::IN),
+            PollFd::new(&wake_rx, PollFlags::IN),
+        ];
         if let Some(ref listener) = ipc_listener {
             fds.push(PollFd::new(listener, PollFlags::IN));
         }
-
         let _ = poll(&mut fds, timeout.as_ref());
+        let ready = |i: usize| {
+            fds.get(i)
+                .is_some_and(|fd| !(fd.revents() & (PollFlags::IN | PollFlags::HUP)).is_empty())
+        };
+        let (from_compositor, woken, from_ipc) = (ready(0), ready(1), ready(2));
 
-        if fds[0].revents().contains(PollFlags::IN) {
+        if from_compositor {
             match conn.recv_events(IoMode::NonBlocking) {
                 Ok(()) => {}
                 Err(e)
@@ -553,61 +519,62 @@ pub fn run_linux_gui(
             }
             conn.dispatch_events(&mut app);
         }
-
-        if let Some(ref listener) = ipc_listener
-            && fds.len() > 1
-            && fds[1].revents().contains(PollFlags::IN)
-        {
+        if woken {
+            let _ = wake_rx.read(&mut [0; 64]);
+        }
+        if from_ipc && let Some(ref listener) = ipc_listener {
             while let Ok((mut stream, _)) = listener.accept() {
                 let mut cmd = String::new();
                 let _ = stream.read_to_string(&mut cmd);
-                let reply = handle_ipc_request(&mut app, cmd.trim());
+                let reply = handle_ipc_request(&mut app.app, cmd.trim());
                 let _ = stream.write_all(reply.as_bytes());
             }
         }
 
-        if app.state.mode.is_active() {
-            app.sync_from_engine();
-            app.dirty = true;
+        let now = Instant::now();
+        if let Some(code) = app
+            .repeat
+            .as_ref()
+            .filter(|r| r.next <= now)
+            .map(|r| r.code)
+        {
+            app.repeat = app.repeat_timing.map(|(_, every)| KeyRepeat {
+                code,
+                next: now + every,
+            });
+            app.press_key(&mut conn, code, true);
         }
+        app.app.tick(now);
+        app.after_event(&mut conn);
     }
 
-    app.engine.shutdown();
+    app.app.shut_down();
     let _ = std::fs::remove_file(&sock_path);
     Ok(())
 }
 
-fn handle_ipc_request(app: &mut WaylandApp, cmd: &str) -> String {
+fn handle_ipc_request(app: &mut App, cmd: &str) -> String {
     match cmd {
         "save" => {
-            app.handle_action(UiAction::SaveReplay);
-            app.state
-                .stats
-                .last_status_message
-                .clone()
-                .unwrap_or_else(|| "ok\n".into())
+            app.act(UiAction::SaveReplay(None));
+            let error = app.state.stats.last_status_message.clone();
+            let saved = app.state.just_saved.as_ref().and_then(|p| p.file_name());
+            match (error, saved) {
+                (None, Some(name)) => format!("Saved {}\n", name.to_string_lossy()),
+                (error, _) => format!("{}\n", error.unwrap_or_else(|| "ok".into())),
+            }
         }
         "record" => {
-            app.handle_action(UiAction::ToggleRecord);
+            app.act(UiAction::ToggleRecord);
             format!("{}\n", app.state.mode.badge_label())
         }
         "toggle-replay" | "replay" | "toggle-arm" | "arm" => {
-            app.handle_action(UiAction::ToggleArm);
+            app.act(UiAction::ToggleArm);
             format!("{}\n", app.state.mode.badge_label())
         }
-        "status" => {
-            app.sync_from_engine();
-            format!(
-                "{{\"mode\":\"{}\",\"fps\":{:.1},\"buffer_used_bytes\":{},\"buffer_cap_bytes\":{},\"encoder\":\"{}\"}}\n",
-                app.state.mode.badge_label(),
-                app.state.stats.fps,
-                app.state.stats.buffer_used_bytes,
-                app.state.stats.buffer_cap_bytes,
-                rhea_core::gpu::json_escape(&app.state.stats.active_encoder_label)
-            )
-        }
+        "status" => app.status_json(),
         "quit" => {
-            app.handle_action(UiAction::Quit);
+            app.act(UiAction::Quit);
             "bye\n".into()
         }
         _ => "unknown command\n".into(),
@@ -618,7 +585,7 @@ fn xdg_surface_cb(ctx: EventCtx<WaylandApp, XdgSurface>) {
     if let xdg_surface::Event::Configure(serial) = ctx.event {
         ctx.proxy.ack_configure(ctx.conn, serial);
         ctx.state.configured = true;
-        ctx.state.dirty = true;
+        ctx.state.app.dirty = true;
     }
 }
 
@@ -628,11 +595,12 @@ fn xdg_toplevel_cb(ctx: EventCtx<WaylandApp, XdgToplevel>) {
             if cfg.width > 0 && cfg.height > 0 {
                 ctx.state.logical_w = cfg.width as u32;
                 ctx.state.logical_h = cfg.height as u32;
-                ctx.state.dirty = true;
+                ctx.state.app.dirty = true;
             }
         }
         xdg_toplevel::Event::Close => {
-            ctx.state.handle_action(UiAction::Quit);
+            ctx.state.app.act(UiAction::Quit);
+            ctx.state.should_quit = true;
         }
         _ => {}
     }
@@ -641,179 +609,113 @@ fn xdg_toplevel_cb(ctx: EventCtx<WaylandApp, XdgToplevel>) {
 fn fractional_scale_cb(ctx: EventCtx<WaylandApp, WpFractionalScaleV1>) {
     if let wp_fractional_scale_v1::Event::PreferredScale(scale_120) = ctx.event {
         ctx.state.scale_120 = scale_120.max(60);
-        ctx.state.dirty = true;
+        ctx.state.app.dirty = true;
     }
 }
 
 fn seat_cb(ctx: EventCtx<WaylandApp, WlSeat>) {
     if let wl_seat::Event::Capabilities(caps) = ctx.event
         && caps.contains(wl_seat::Capability::Keyboard)
+        && !std::mem::replace(&mut ctx.state.has_keyboard, true)
     {
         let _ = ctx.proxy.get_keyboard_with_cb(ctx.conn, keyboard_cb);
     }
 }
 
 fn pointer_cb(ctx: EventCtx<WaylandApp, WlPointer>) {
-    match ctx.event {
+    const BTN_LEFT: u32 = 272;
+    const BTN_RIGHT: u32 = 273;
+    let app = ctx.state;
+    let event = match ctx.event {
         wl_pointer::Event::Enter(ev) => {
-            let x = ev.surface_x.as_f32();
-            let y = ev.surface_y.as_f32();
-            ctx.state.hover = Some((x, y));
-            if let Some(cs) = ctx.state.cursor_shape {
-                cs.set_shape(
-                    ctx.conn,
-                    ev.serial,
-                    wp_cursor_shape_device_v1::Shape::Default,
-                );
-            }
-            ctx.state.dirty = true;
+            app.pointer_serial = ev.serial;
+            app.cursor = None;
+            InputEvent::PointerMove(ev.surface_x.as_f32(), ev.surface_y.as_f32())
         }
         wl_pointer::Event::Motion(ev) => {
-            let x = ev.surface_x.as_f32();
-            let y = ev.surface_y.as_f32();
-            ctx.state.hover = Some((x, y));
-            if let Some(kind) = ctx.state.active_slider
-                && let Some(slider) = ctx.state.layout.slider(kind)
-            {
-                let pct = slider.value_at_x(x);
-                ctx.state.apply_slider_volume(kind, pct, false);
-            }
-            ctx.state.dirty = true;
+            InputEvent::PointerMove(ev.surface_x.as_f32(), ev.surface_y.as_f32())
         }
-        wl_pointer::Event::Leave(_) => {
-            ctx.state.hover = None;
-            if ctx.state.active_slider.take().is_some() {
-                ctx.state.save_config();
-            }
-            ctx.state.dirty = true;
-        }
+        wl_pointer::Event::Leave(_) => InputEvent::PointerLeave,
         wl_pointer::Event::Button(ev) => {
-            // BTN_LEFT = 272, BTN_RIGHT = 273
-            if ev.button == 272 && ev.state == wl_pointer::ButtonState::Pressed {
-                if let Some((hx, hy)) = ctx.state.hover {
-                    if let Some(slider) = ctx.state.layout.hit_slider(hx, hy) {
-                        ctx.state.active_slider = Some(slider.kind);
-                        let pct = slider.value_at_x(hx);
-                        ctx.state.apply_slider_volume(slider.kind, pct, false);
-                    } else if let Some(action) = ctx.state.layout.hit_test(hx, hy) {
-                        ctx.state.handle_action(action);
-                    }
-                }
-            } else if ev.button == 272 && ev.state == wl_pointer::ButtonState::Released {
-                if ctx.state.active_slider.take().is_some() {
-                    ctx.state.save_config();
-                }
-            } else if ev.button == 273
-                && ev.state == wl_pointer::ButtonState::Pressed
-                && let Some((hx, hy)) = ctx.state.hover
-                && let Some(slider) = ctx.state.layout.hit_slider(hx, hy)
-            {
-                ctx.state.apply_slider_volume(slider.kind, 100, true);
+            app.input_serial = ev.serial;
+            let pressed = ev.state == wl_pointer::ButtonState::Pressed;
+            match (ev.button, pressed, app.app.ui.pointer()) {
+                (BTN_LEFT, true, Some((x, y))) => InputEvent::PointerDown(x, y),
+                (BTN_LEFT, false, _) => InputEvent::PointerUp,
+                (BTN_RIGHT, true, Some((x, y))) => InputEvent::PointerReset(x, y),
+                _ => return,
             }
         }
-        wl_pointer::Event::Axis(ev) => {
-            if ev.axis == wl_pointer::Axis::VerticalScroll
-                && let Some((hx, hy)) = ctx.state.hover
-                && let Some(slider) = ctx.state.layout.hit_slider(hx, hy)
-            {
-                let delta = ev.value.as_f32();
-                if delta.abs() > 0.01 {
-                    let step = if delta < 0.0 { 5 } else { -5 };
-                    ctx.state.step_slider_volume(slider.kind, step);
-                }
-            }
+        wl_pointer::Event::AxisSource(source) => {
+            app.fine_scroll = source != wl_pointer::AxisSource::Wheel;
+            return;
         }
-        _ => {}
-    }
+        wl_pointer::Event::Axis(ev) if ev.axis == wl_pointer::Axis::VerticalScroll => {
+            let speed = if app.fine_scroll { 1.5 } else { 4.0 };
+            InputEvent::Wheel(ev.value.as_f32() * speed)
+        }
+        _ => return,
+    };
+    app.input(ctx.conn, event);
 }
 
 fn is_modifier_evdev(code: u32) -> bool {
-    matches!(code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
+    matches!(code, 29 | 42 | 54 | 56 | 58 | 69 | 97 | 100 | 125 | 126)
 }
 
 fn keyboard_cb(ctx: EventCtx<WaylandApp, WlKeyboard>) {
+    let app = ctx.state;
     match ctx.event {
-        wl_keyboard::Event::Leave(_) => {
-            ctx.state.shift_held = false;
-            ctx.state.ctrl_held = false;
-            ctx.state.alt_held = false;
-            ctx.state.super_held = false;
-            if ctx.state.state.recording_hotkey.is_some() {
-                ctx.state.handle_action(UiAction::CancelHotkeyCapture);
+        wl_keyboard::Event::Keymap(map) => {
+            if map.format == wl_keyboard::KeymapFormat::XkbV1 {
+                let mut text = vec![0; map.size as usize];
+                if File::from(map.fd).read_exact_at(&mut text, 0).is_ok() {
+                    app.keymap = Keymap::parse(&String::from_utf8_lossy(&text));
+                }
             }
+        }
+        wl_keyboard::Event::RepeatInfo(info) => {
+            app.repeat_timing = (info.rate > 0).then(|| {
+                (
+                    Duration::from_millis(info.delay.max(0) as u64),
+                    Duration::from_secs(1) / info.rate as u32,
+                )
+            });
+        }
+        wl_keyboard::Event::Enter(_) => app.app.set_focused(true),
+        wl_keyboard::Event::Leave(_) => {
+            app.mods = HotkeyModifiers::NONE;
+            app.repeat = None;
+            app.app.set_focused(false);
+            app.after_event(ctx.conn);
         }
         wl_keyboard::Event::Modifiers(m) => {
-            ctx.state.shift_held = (m.mods_depressed & 0x01) != 0;
-            ctx.state.ctrl_held = (m.mods_depressed & 0x04) != 0;
-            ctx.state.alt_held = (m.mods_depressed & 0x08) != 0;
-            ctx.state.super_held = (m.mods_depressed & 0x40) != 0;
+            app.mods = HotkeyModifiers {
+                shift: m.mods_depressed & 0x01 != 0,
+                ctrl: m.mods_depressed & 0x04 != 0,
+                alt: m.mods_depressed & 0x08 != 0,
+                win: m.mods_depressed & 0x40 != 0,
+            };
+            app.level = Level {
+                shift: (m.mods_depressed | m.mods_latched) & 0x01 != 0,
+                caps: m.mods_locked & 0x02 != 0,
+                num_lock: m.mods_locked & 0x10 != 0,
+                alt_gr: (m.mods_depressed | m.mods_latched) & 0x80 != 0,
+                layout: m.group as usize,
+            };
         }
         wl_keyboard::Event::Key(ev) if ev.state == wl_keyboard::KeyState::Pressed => {
-            let mods = HotkeyModifiers {
-                ctrl: ctx.state.ctrl_held,
-                alt: ctx.state.alt_held,
-                shift: ctx.state.shift_held,
-                win: ctx.state.super_held,
-            };
-
-            if let Some(slot) = ctx.state.state.recording_hotkey {
-                if ev.key == 1 {
-                    ctx.state.handle_action(UiAction::CancelHotkeyCapture);
-                } else if (ev.key == 14 || ev.key == 111) && mods.is_empty() {
-                    ctx.state.handle_action(UiAction::SetHotkey(slot, None));
-                } else if !is_modifier_evdev(ev.key)
-                    && let Some(key) = HotkeyKey::from_linux_evdev(ev.key)
-                {
-                    let binding = HotkeyBinding::new(mods, key);
-                    if binding.is_valid_global() {
-                        ctx.state
-                            .handle_action(UiAction::SetHotkey(slot, Some(binding)));
-                    } else {
-                        ctx.state.state.hotkey_error =
-                            Some("Add Ctrl, Alt, or Win for typing keys".into());
-                        ctx.state.dirty = true;
-                    }
-                }
-                return;
+            app.input_serial = ev.serial;
+            if !is_modifier_evdev(ev.key) {
+                app.repeat = app.repeat_timing.map(|(delay, _)| KeyRepeat {
+                    code: ev.key,
+                    next: Instant::now() + delay,
+                });
             }
-
-            // Match configured custom hotkeys inside the Wayland window as well.
-            if let Some(key) = HotkeyKey::from_linux_evdev(ev.key)
-                && let Some(slot) = ctx.state.state.config.hotkeys.matching_slot(key, mods)
-            {
-                let act = match slot {
-                    HotkeySlot::ToggleArm => UiAction::ToggleArm,
-                    HotkeySlot::SaveReplay => UiAction::SaveReplay,
-                    HotkeySlot::ToggleRecord => UiAction::ToggleRecord,
-                    HotkeySlot::ToggleMic => UiAction::ToggleMicAudio,
-                };
-                ctx.state.handle_action(act);
-                return;
-            }
-
-            // Linux evdev keycodes (Wayland key = evdev code)
-            let action = match ev.key {
-                1 => {
-                    // Esc
-                    if ctx.state.state.show_shortcuts {
-                        Some(UiAction::ToggleShortcuts)
-                    } else {
-                        Some(UiAction::Quit)
-                    }
-                }
-                57 => Some(UiAction::ToggleArm),       // Space
-                31 => Some(UiAction::SaveReplay),      // S
-                19 => Some(UiAction::ToggleRecord),    // R
-                50 => Some(UiAction::ToggleMicAudio),  // M
-                24 => Some(UiAction::OpenClipsFolder), // O
-                53 if ctx.state.shift_held => Some(UiAction::ToggleShortcuts), // ?
-                16 if ctx.state.ctrl_held => Some(UiAction::Quit), // Ctrl+Q
-                17 if ctx.state.ctrl_held => Some(UiAction::Quit), // Ctrl+W
-                _ => None,
-            };
-            if let Some(act) = action {
-                ctx.state.handle_action(act);
-            }
+            app.press_key(ctx.conn, ev.key, false);
+        }
+        wl_keyboard::Event::Key(ev) if app.repeat.as_ref().is_some_and(|r| r.code == ev.key) => {
+            app.repeat = None;
         }
         _ => {}
     }
