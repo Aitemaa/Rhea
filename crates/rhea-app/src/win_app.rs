@@ -40,8 +40,8 @@ use windows::Win32::System::Power::{
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
-    UnregisterHotKey, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    UnregisterHotKey, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClientRect, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_MINIMIZE, SW_SHOW, SetTimer, ShowWindow,
-    TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
@@ -989,7 +989,7 @@ unsafe extern "system" fn wnd_proc(
                         x if x == b'R' as u16 => Some(UiAction::ToggleRecord),
                         x if x == b'M' as u16 => Some(UiAction::ToggleMicAudio),
                         x if x == b'O' as u16 => Some(UiAction::OpenClipsFolder),
-                        0xBF if mods.shift => Some(UiAction::ToggleShortcuts), // '?'
+                        x if x == VK_F1.0 => Some(UiAction::ToggleShortcuts),
                         x if x == b'Q' as u16 && mods.ctrl => Some(UiAction::Quit),
                         x if x == b'W' as u16 && mods.ctrl => Some(UiAction::Quit),
                         _ => None,
@@ -1008,6 +1008,21 @@ unsafe extern "system" fn wnd_proc(
                 // SAFETY: preserve default system keys (e.g. Alt+F4) when not capturing.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+        }
+        WM_CHAR => {
+            if matches!(u8::try_from(wparam.0), Ok(b'?' | b'/')) {
+                let deferred = WIN_APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut()
+                        && app.state.recording_hotkey.is_none()
+                    {
+                        return app.handle_action(UiAction::ToggleShortcuts);
+                    }
+                    None
+                });
+                run_deferred(deferred);
+            }
+            LRESULT(0)
         }
         WM_KILLFOCUS => {
             let deferred = WIN_APP.with(|cell| {

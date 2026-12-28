@@ -68,7 +68,7 @@ Measured live on **CachyOS + Niri** (`WAYLAND_DISPLAY=wayland-1`, Intel Iris Xe)
 | `R` | `Alt+F9` / `rhea record` | Start or stop manual recording |
 | `M` | `Alt+M` | Toggle microphone mute |
 | `O` | — | Open saved clips folder |
-| `?` | — | Toggle keyboard shortcuts overlay |
+| `?` / `F1` | — | Toggle keyboard shortcuts overlay |
 | `Esc` | — | Close overlay or close window |
 | `Ctrl+Q` | `rhea quit` | Stop capture and exit cleanly (0 processes) |
 
@@ -93,9 +93,9 @@ rhea --screenshot out.png [--light]            # offscreen 2x HiDPI PNG render
 
 Stutter, crash, or anything odd:
 
-1. Press `?` and turn on **Debug mode**.
+1. Click the `?` button at the top right (or press `F1`) and turn on **Debug mode**.
 2. Play until the problem happens. Save a replay of it if you can.
-3. Press `?` and click **Save report**. The `logs` folder opens with a `report-….txt` file.
+3. Click `?` again and click **Save report**. The `logs` folder opens with a `report-….txt` file.
 
 If Rhea crashed, start it again and save the report then. `rhea report` does the same from a terminal, even when the app will not start.
 

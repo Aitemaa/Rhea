@@ -801,12 +801,12 @@ fn keyboard_cb(ctx: EventCtx<WaylandApp, WlKeyboard>) {
                         Some(UiAction::Quit)
                     }
                 }
-                57 => Some(UiAction::ToggleArm),       // Space
-                31 => Some(UiAction::SaveReplay),      // S
-                19 => Some(UiAction::ToggleRecord),    // R
-                50 => Some(UiAction::ToggleMicAudio),  // M
-                24 => Some(UiAction::OpenClipsFolder), // O
-                53 if ctx.state.shift_held => Some(UiAction::ToggleShortcuts), // ?
+                57 => Some(UiAction::ToggleArm),            // Space
+                31 => Some(UiAction::SaveReplay),           // S
+                19 => Some(UiAction::ToggleRecord),         // R
+                50 => Some(UiAction::ToggleMicAudio),       // M
+                24 => Some(UiAction::OpenClipsFolder),      // O
+                53 | 59 => Some(UiAction::ToggleShortcuts), // ? or F1
                 16 if ctx.state.ctrl_held => Some(UiAction::Quit), // Ctrl+Q
                 17 if ctx.state.ctrl_held => Some(UiAction::Quit), // Ctrl+W
                 _ => None,
