@@ -60,7 +60,8 @@ jobs:
             target/release/SHA256SUMS-windows.txt
 
   linux:
-    runs-on: ubuntu-latest
+    # A newer runner raises the minimum glibc of the binary.
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -81,8 +82,11 @@ jobs:
         run: |
           ver="${{ steps.version.outputs.version }}"
           stage="target/release/rhea-${ver}-linux-x64"
-          mkdir -p "$stage"
-          cp target/release/rhea packaging/linux/rhea.desktop packaging/linux/install.sh assets/icon.svg LICENSE "$stage/"
+          mkdir -p "$stage/packaging/linux" "$stage/packaging/niri" "$stage/assets"
+          cp target/release/rhea LICENSE "$stage/"
+          cp packaging/linux/rhea.desktop packaging/linux/install.sh "$stage/packaging/linux/"
+          cp packaging/niri/rhea.kdl "$stage/packaging/niri/"
+          cp assets/icon.svg "$stage/assets/"
           tar -C target/release -czf "${stage}.tar.gz" "rhea-${ver}-linux-x64"
           (cd target/release && sha256sum "rhea-${ver}-linux-x64.tar.gz" > SHA256SUMS-linux.txt)
       - uses: actions/upload-artifact@v7
