@@ -139,6 +139,10 @@ cargo test --workspace
 
 ### Linux (Wayland / CachyOS + Niri)
 
+Download `rhea-<version>-linux-x64.tar.gz` from Releases (needs glibc 2.36 or newer, such as Debian 12 or Ubuntu 24.04), unpack it, and run `./packaging/linux/install.sh`.
+
+To build from source:
+
 ```bash
 cargo build --release -p rhea-app    # → target/release/rhea
 cargo test --workspace
